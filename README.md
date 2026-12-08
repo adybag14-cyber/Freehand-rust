@@ -50,10 +50,10 @@ freehand --provider openai-chat --api-base http://127.0.0.1:8000/v1 --auth none 
 | `freehand --resume ID` | Open a session by ID or unique prefix. Add `--fork` for a copy. |
 | `freehand sessions export ID -o chat.html` | Export the transcript as HTML. Use a `.md` filename for Markdown. |
 | `freehand sessions rm ID` | Move a session into the local trash. |
-| `freehand stats` | Show total recorded model calls, input tokens and output tokens. |
+| `freehand stats` | Compare recent Freehand, Codex and Claude Code token use. Add `--days N` or `--by-model`. |
 | `freehand status` | Show whether credentials are available. |
 
-Type `/help` in a session to see interactive commands. A bare assistant reply ends a turn. With `-p`, stdout contains the final answer and activity goes to stderr. With `--json`, stdout contains JSON Lines including session, model call, text, tool and result events. Responses streams incremental text. Chat Completions and Anthropic currently deliver text on response completion.
+Type `/help` in a session to see interactive commands. A bare assistant reply ends a turn. With `-p`, stdout contains the final answer and activity goes to stderr. With `--json`, stdout contains JSON Lines including session, model call, text, tool and result events. All three HTTP protocols support streamed text. Chat Completions reassembles tool-call fragments, and Anthropic preserves signed thinking blocks.
 
 ## Storage and configuration
 
@@ -90,7 +90,12 @@ freehand mcp remove docs
 
 ## Port coverage
 
-This version implements the interactive line-oriented terminal, headless CLI, the three core model protocols, OAuth/API-key login, Bash tool execution, editable context, token and cost metering, session resume/fork/export, project instructions, skills, and on-demand MCP stdio/HTTP clients. The terminal adds per-command review. Upstream also ships a full-screen TUI, browser and Electron workbenches, ACP editor integration, workspace snapshots and undo, optional context compaction, additional cloud-provider integrations and persistent MCP daemons. Those features are outside this version's coverage.
+The [CLI coverage record](CLI-PARITY.md) tracks the command surface and behavior against the pinned Microsoft revision. The port includes a native terminal editor, workspace snapshots and undo, request tracing, optional compaction, cloud service presets, and an ACP v1 stdio adapter. The browser and Electron workbenches are separate upstream interfaces.
+
+The optional Copilot integration uses Microsoft's Rust SDK 2.0.6. Build with `cargo install --locked --git https://github.com/adybag14-cyber/Freehand-rust --features copilot-bundled` for the SDK-managed runtime, or use `--features copilot-sdk` and set `FREEHAND_COPILOT_LIBRARY` to the matching native runtime library. GitHub's CI executable includes the local-runtime adapter. Then run `freehand login copilot`. The SDK keeps its sign-in in its own directory and enforces managed-policy checks before and after each model turn.
+
+`freehand login --help` lists the region, resource, project and deployment options. Use `freehand models --sync` to refresh context windows and prices, `freehand trace --verify` to check recorded requests, and `freehand gc --dry-run` to preview storage cleanup. An editor can launch `freehand acp` and communicate over stdin/stdout.
+
 
 ## Build and verify
 

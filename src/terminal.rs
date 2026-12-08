@@ -1,0 +1,265 @@
+use crate::{
+    context,
+    session::{self, Session},
+    settings,
+};
+use anyhow::{Context, Result, bail, ensure};
+use reedline::{
+    ColumnarMenu, DefaultCompleter, DefaultPrompt, DefaultPromptSegment, EditCommand, Emacs,
+    FileBackedHistory, KeyCode, KeyModifiers, MenuBuilder, MouseClickMode, Reedline, ReedlineEvent,
+    ReedlineMenu, Signal, Vi, default_emacs_keybindings,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub const COMMANDS: &str = "/help /quit /exit /status /usage /model /effort /thinking /theme /resume /new /clear /rename /context /skills /mcp /undo /diff /copy /fork /branch /export /vim /mouse /login /logout /init /review";
+fn dirs(home: &Path, cwd: &Path, trusted: bool) -> Vec<PathBuf> {
+    let mut d = vec![home.join("commands")];
+    if trusted {
+        for p in [context::root(cwd), cwd] {
+            let c = p.join(".freehand/commands");
+            if !d.contains(&c) {
+                d.push(c)
+            }
+        }
+    }
+    d
+}
+pub fn expand(home: &Path, s: &Session, cmd: &str, args: &str) -> Result<Option<String>> {
+    let name = cmd.trim_start_matches('/').to_ascii_lowercase();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Ok(None);
+    }
+    let builtin: Value = serde_json::from_str(include_str!("../assets/commands.json"))?;
+    let mut body = builtin[&name][1].as_str().map(str::to_owned);
+    if let Some(skill) = context::skills(home, &s.cwd, s.trusted)?.get(&name) {
+        body = Some(format!(
+            "Use the {name} skill: read {} first and follow it.\n\n$ARGUMENTS",
+            crate::shell::display_path(&skill.path)
+        ));
+    }
+    for d in dirs(home, &s.cwd, s.trusted) {
+        let p = d.join(format!("{name}.md"));
+        if p.is_file() {
+            let text = fs::read_to_string(p)?;
+            let mut lines = text.lines();
+            body = Some(if lines.next().is_some_and(|x| x.trim() == "---") {
+                if let Some(i) = lines.position(|l| l.trim() == "---") {
+                    text.lines().skip(i + 2).collect::<Vec<_>>().join("\n")
+                } else {
+                    text
+                }
+            } else {
+                text
+            });
+        }
+    }
+    Ok(body
+        .map(|s| {
+            if s.contains("$ARGUMENTS") {
+                s.replace("$ARGUMENTS", args)
+            } else {
+                format!("{s}\n\n{args}")
+            }
+        })
+        .map(|s| s.trim().into()))
+}
+fn editor_program(path: &Path) -> Command {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| {
+            if cfg!(windows) {
+                "notepad.exe".into()
+            } else {
+                "vi".into()
+            }
+        });
+    let words = shell_words::split(&editor).unwrap_or_else(|_| vec![editor.clone()]);
+    let mut cmd = if Path::new(&editor).is_file() {
+        Command::new(editor)
+    } else {
+        let mut cmd = Command::new(words.first().map(String::as_str).unwrap_or("vi"));
+        cmd.args(&words[1..]);
+        cmd
+    };
+    cmd.arg(path);
+    cmd
+}
+pub fn edit(path: &Path) -> Result<()> {
+    ensure!(editor_program(path).status()?.success(), "editor failed");
+    Ok(())
+}
+pub fn option(home: &Path, key: &str, v: Value) -> Result<()> {
+    let _guard = settings::lock(home, "config.lock", true)?;
+    let path = home.join("config.json");
+    let mut opts = settings::optional(&path)?;
+    opts[key] = v;
+    settings::save(&path, &opts)
+}
+pub fn line_editor(home: &Path, s: &Session) -> Result<Reedline> {
+    let cfg = settings::optional(&home.join("config.json"))?;
+    let mut words: Vec<String> = COMMANDS.split_whitespace().map(str::to_owned).collect();
+    words.extend(
+        context::skills(home, &s.cwd, s.trusted)?
+            .into_keys()
+            .map(|n| format!("/{n}")),
+    );
+    for d in dirs(home, &s.cwd, s.trusted) {
+        if d.is_dir() {
+            for e in fs::read_dir(d)? {
+                let p = e?.path();
+                if p.extension().is_some_and(|x| x == "md")
+                    && let Some(n) = p.file_stem()
+                {
+                    words.push(format!("/{}", n.to_string_lossy()))
+                }
+            }
+        }
+    }
+    let history = FileBackedHistory::with_file(2000, home.join("history"))?;
+    let mut keys = default_emacs_keybindings();
+    keys.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Tab,
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::Menu("commands".into()),
+            ReedlineEvent::MenuNext,
+        ]),
+    );
+    keys.add_binding(
+        KeyModifiers::ALT,
+        KeyCode::Enter,
+        ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
+    );
+    keys.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('g'),
+        ReedlineEvent::OpenEditor,
+    );
+    let tmp = s.dir.join("draft.txt");
+    let mut editor = Reedline::create()
+        .with_history(Box::new(history))
+        .with_completer(Box::new(DefaultCompleter::new_with_wordlen(words, 1)))
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+            ColumnarMenu::default().with_name("commands"),
+        )))
+        .with_buffer_editor(editor_program(&tmp), tmp)
+        .with_edit_mode(Box::new(Emacs::new(keys)))
+        .with_mouse_click(if cfg["mouse"] == false {
+            MouseClickMode::Disabled
+        } else {
+            MouseClickMode::Enabled
+        })
+        .use_bracketed_paste(true);
+    if cfg["editor_mode"] == "vim" {
+        editor = editor.with_edit_mode(Box::new(Vi::default()))
+    }
+    Ok(editor)
+}
+pub fn input(editor: &mut Reedline, s: &Session) -> Result<Option<String>> {
+    let prompt = DefaultPrompt::new(
+        DefaultPromptSegment::Basic(s.config.model.clone()),
+        DefaultPromptSegment::Basic(s.meter.line()),
+    );
+    Ok(match editor.read_line(&prompt)? {
+        Signal::Success(text) => Some(text),
+        Signal::CtrlD => None,
+        _ => Some(String::new()),
+    })
+}
+pub fn pick(home: &Path, cwd: &Path, all: bool) -> Result<Option<session::Entry>> {
+    let entries: Vec<_> = session::entries(home)?
+        .into_iter()
+        .filter(|e| all || e.cwd == cwd)
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    for (i, e) in entries.iter().enumerate() {
+        let meta = settings::read(&e.dir.join("session.json"))?;
+        eprintln!(
+            "{}  {}  {}",
+            i + 1,
+            e.id,
+            meta["title"].as_str().unwrap_or_default()
+        );
+    }
+    eprint!("Session number (Enter cancels): ");
+    io::stderr().flush()?;
+    let mut ans = String::new();
+    io::stdin().read_line(&mut ans)?;
+    if ans.trim().is_empty() {
+        return Ok(None);
+    }
+    let i: usize = ans.trim().parse()?;
+    ensure!(i > 0 && i <= entries.len(), "invalid selection");
+    Ok(entries.into_iter().nth(i - 1))
+}
+pub fn copy(s: &Session, arg: &str) -> Result<()> {
+    let replies: Vec<_> = s
+        .items
+        .iter()
+        .filter(|it| it["role"] == "assistant")
+        .filter_map(|it| {
+            let v = &it["content"];
+            let text = if let Some(t) = v.as_str() {
+                t.into()
+            } else {
+                v.as_array()?
+                    .iter()
+                    .filter_map(|x| x["text"].as_str())
+                    .collect::<String>()
+            };
+            (!text.trim().is_empty()).then_some(text)
+        })
+        .collect();
+    let n = match arg {
+        "" | "code" => 1,
+        _ => arg.parse::<usize>()?,
+    };
+    ensure!(n > 0 && n <= replies.len(), "no matching reply");
+    let mut txt = replies[replies.len() - n].clone();
+    if arg == "code" {
+        let (_, body) = txt
+            .split_once("\u{60}\u{60}\u{60}")
+            .context("no fenced code block")?;
+        let (_, body) = body.split_once('\n').context("no fenced code block")?;
+        txt = body
+            .split("\u{60}\u{60}\u{60}")
+            .next()
+            .unwrap_or(body)
+            .into()
+    }
+    arboard::Clipboard::new()?.set_text(txt)?;
+    Ok(())
+}
+pub fn display_setting(home: &Path, cmd: &str, arg: &str) -> Result<()> {
+    let cfg = settings::optional(&home.join("config.json"))?;
+    match cmd {
+        "/vim" => option(
+            home,
+            "editor_mode",
+            json!(if cfg["editor_mode"] == "vim" {
+                "emacs"
+            } else {
+                "vim"
+            }),
+        ),
+        "/mouse" => option(home, "mouse", json!(cfg["mouse"] == false)),
+        "/theme" if matches!(arg, "dark" | "light" | "auto") => option(home, "theme", json!(arg)),
+        "/thinking" if matches!(arg, "off" | "titles" | "full") => {
+            option(home, "show_thinking", json!(arg))
+        }
+        "/theme" => bail!("use /theme dark, light or auto"),
+        _ => bail!("use /thinking off, titles or full"),
+    }
+}

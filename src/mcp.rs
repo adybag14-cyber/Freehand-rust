@@ -14,11 +14,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod persistent;
 const VERSION: &str = "2025-06-18";
 #[derive(Subcommand)]
 pub enum McpCommand {
     List,
+    #[command(name = "_daemon", hide = true)]
+    Daemon {
+        name: String,
+        fingerprint: String,
+    },
     Add {
+        #[arg(long)]
+        persistent: bool,
         name: String,
         #[arg(long)]
         url: Option<String>,
@@ -319,6 +327,9 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
     };
     let mut cfg = settings::optional(&path)?;
     match cmd {
+        Some(McpCommand::Daemon { name, fingerprint }) => {
+            persistent::serve(home, name, fingerprint)?
+        }
         None | Some(McpCommand::List) => {
             if let Some(m) = cfg["mcp_servers"].as_object() {
                 for name in m.keys() {
@@ -327,6 +338,7 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             }
         }
         Some(McpCommand::Add {
+            persistent,
             name,
             url,
             header,
@@ -334,7 +346,8 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             argv,
         }) => {
             ensure!(!name.trim().is_empty(), "missing server name");
-            let spec = if let Some(url) = url {
+            let mut spec = if let Some(url) = url {
+                ensure!(!persistent, "persistent mode applies to stdio servers");
                 ensure!(
                     argv.is_empty() && env.is_empty(),
                     "HTTP servers use URL and headers"
@@ -350,6 +363,9 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
                 let (exe, args) = argv.split_first().context("supply a command after --")?;
                 json!({"command":exe,"args":args,"env":pairs(env)?})
             };
+            if *persistent {
+                spec["persistent"] = true.into()
+            }
             cfg["mcp_servers"][name] = spec;
             settings::save(&path, &cfg)?;
         }
@@ -366,11 +382,18 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             json,
             timeout,
         }) => {
-            let mut rpc = Rpc::new(
-                cfg["mcp_servers"].get(name).context("unknown MCP server")?,
-                *timeout,
-            )?;
-            let all = rpc.tools()?;
+            let spec = cfg["mcp_servers"].get(name).context("unknown MCP server")?;
+            let all = if spec["persistent"] == true {
+                serde_json::from_value(persistent::invoke(
+                    home,
+                    name,
+                    spec,
+                    json!({"method":"tools/list"}),
+                    *timeout,
+                )?)?
+            } else {
+                Rpc::new(spec, *timeout)?.tools()?
+            };
             if let Some(name) = tool {
                 let t = all
                     .iter()
@@ -397,11 +420,19 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
         }) => {
             let args: Value = serde_json::from_str(arguments)?;
             ensure!(args.is_object(), "expected JSON arguments object");
-            let mut rpc = Rpc::new(
-                cfg["mcp_servers"].get(name).context("unknown MCP server")?,
-                *timeout,
-            )?;
-            let v = rpc.request("tools/call", json!({"name":tool,"arguments":args}))?;
+            let spec = cfg["mcp_servers"].get(name).context("unknown MCP server")?;
+            let params = json!({"name":tool,"arguments":args});
+            let v = if spec["persistent"] == true {
+                persistent::invoke(
+                    home,
+                    name,
+                    spec,
+                    json!({"method":"tools/call","params":params}),
+                    *timeout,
+                )?
+            } else {
+                Rpc::new(spec, *timeout)?.request("tools/call", params)?
+            };
             println!("{}", serde_json::to_string_pretty(&v)?);
             ensure!(v["isError"] != true, "server reported a tool error");
         }

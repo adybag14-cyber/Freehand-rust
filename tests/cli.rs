@@ -9,6 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+#[path = "cli/features.rs"]
+mod features;
+#[path = "cli/protocols.rs"]
+mod protocols;
 
 struct Mock {
     base: String,

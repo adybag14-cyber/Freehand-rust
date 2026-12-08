@@ -64,10 +64,11 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         .error_for_status()?
         .json()?)
 }
-pub fn login(home: &Path, port: u16, no_browser: bool) -> Result<()> {
+pub fn login(home: &Path, port: u16, no_browser: bool, new_account: bool) -> Result<()> {
     login_flow(
         home,
         port,
+        new_account,
         |url| {
             eprintln!("Continue with ChatGPT in your browser:\n{url}");
             if !no_browser {
@@ -80,6 +81,7 @@ pub fn login(home: &Path, port: u16, no_browser: bool) -> Result<()> {
 fn login_flow(
     home: &Path,
     port: u16,
+    new_account: bool,
     open: impl FnOnce(&Url),
     redeem: impl FnOnce(&[(&str, &str)]) -> Result<Value>,
 ) -> Result<()> {
@@ -94,7 +96,14 @@ fn login_flow(
             id
         };
         let data = settings::optional(&home.join("auth.json"))?;
-        (host, active(&data).cloned().unwrap_or(Value::Null))
+        (
+            host,
+            if new_account {
+                Value::Null
+            } else {
+                active(&data).cloned().unwrap_or(Value::Null)
+            },
+        )
     };
     let listener =
         TcpListener::bind(("127.0.0.1", port)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
@@ -231,7 +240,14 @@ pub fn key(home: &Path, name: &str, remove: bool) -> Result<()> {
     let value = if remove {
         None
     } else {
-        let key = rpassword::prompt_password(format!("Enter {name}: "))?;
+        use std::io::IsTerminal;
+        let key = if std::io::stdin().is_terminal() {
+            rpassword::prompt_password(format!("Enter {name}: "))?
+        } else {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            line
+        };
         ensure!(!key.trim().is_empty(), "empty key");
         Some(key.trim().to_owned())
     };
@@ -259,6 +275,30 @@ pub fn logout(home: &Path) -> Result<()> {
     Ok(())
 }
 pub fn credential(home: &Path, cfg: &Config) -> Result<(Option<String>, bool)> {
+    if cfg.provider == Provider::Copilot {
+        ensure!(
+            crate::copilot::ready_status(home)?["authenticated"] == true,
+            "sign in with freehand login copilot"
+        );
+        return Ok((None, false));
+    }
+    if cfg.auth == "google" {
+        let url = Url::parse(&cfg.api_base)?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str() == Some("aiplatform.googleapis.com")
+                && url.port().is_none(),
+            "Google credentials require a Vertex AI endpoint"
+        );
+        let credentials = google_cloud_auth::credentials::Builder::default()
+            .with_scopes(["https://www.googleapis.com/auth/cloud-platform"])
+            .build_access_token_credentials()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let token = runtime.block_on(credentials.access_token())?;
+        return Ok((Some(token.token), false));
+    }
     if cfg.auth == "none" {
         return Ok((None, false));
     }

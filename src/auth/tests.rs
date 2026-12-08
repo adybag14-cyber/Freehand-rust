@@ -11,6 +11,7 @@ fn browser_callback_pkce_and_claims() {
         let result = login_flow(
             home.path(),
             0,
+            false,
             |url| {
                 let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
                 let mut cb = Url::parse(&params["redirect_uri"]).unwrap();

@@ -15,6 +15,7 @@ pub enum Provider {
     #[default]
     OpenaiResponses,
     OpenaiChat,
+    Copilot,
     Anthropic,
 }
 impl Provider {
@@ -34,6 +35,7 @@ impl Provider {
         match self {
             Self::Anthropic => "claude-opus-5-5",
             Self::OpenaiChat => "",
+            Self::Copilot => "auto",
             _ => "gpt-6.1-sol",
         }
     }
@@ -56,6 +58,11 @@ pub struct Config {
     pub max_cost_usd: Option<f64>,
     pub max_output_tokens: Option<u64>,
     pub pricing_per_token: Value,
+    pub shell_environment_policy: Value,
+    pub stream: bool,
+    pub compaction: Value,
+    pub context_window: Option<u64>,
+    pub progress_updates: Option<bool>,
     pub request_max_retries: u32,
     pub stream_idle_timeout_ms: u64,
 }
@@ -76,6 +83,11 @@ impl Default for Config {
             max_cost_usd: None,
             max_output_tokens: None,
             pricing_per_token: Value::Null,
+            shell_environment_policy: Value::Null,
+            stream: true,
+            compaction: Value::Null,
+            context_window: None,
+            progress_updates: None,
             request_max_retries: 4,
             stream_idle_timeout_ms: 300000,
         }
@@ -97,7 +109,10 @@ impl Config {
             "choose a gateway model with --model"
         );
         ensure!(
-            matches!(self.auth.as_str(), "auto" | "api_key" | "none" | "chatgpt"),
+            matches!(
+                self.auth.as_str(),
+                "auto" | "api_key" | "none" | "chatgpt" | "google"
+            ),
             "unsupported auth setting"
         );
         let url = reqwest::Url::parse(&self.api_base)?;

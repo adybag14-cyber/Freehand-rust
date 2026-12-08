@@ -38,7 +38,7 @@ impl Meter {
                     write,
                 )
             }
-            Provider::OpenaiChat => (
+            Provider::OpenaiChat | Provider::Copilot => (
                 get(&u["prompt_tokens"]),
                 get(&u["completion_tokens"]),
                 get(&u["prompt_tokens_details"]["cached_tokens"]),

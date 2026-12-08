@@ -1,11 +1,24 @@
+mod acp;
 mod agent;
 mod auth;
+mod catalog;
+mod compaction;
+mod content;
 mod context;
+mod copilot;
+mod effort;
+mod hooks;
+mod maintenance;
 mod mcp;
 mod provider;
+mod services;
 mod session;
 mod settings;
 mod shell;
+mod snapshots;
+mod streams;
+mod terminal;
+mod trace;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -29,6 +42,8 @@ struct Args {
     /// Run a task headlessly (use - for standard input).
     #[arg(short = 'p', long = "print", value_name = "TASK")]
     task: Option<String>,
+    #[arg(long, hide = true, requires = "task")]
+    content_blocks: bool,
     /// Emit JSON Lines for a headless run.
     #[arg(long, requires = "task")]
     json: bool,
@@ -36,7 +51,7 @@ struct Args {
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     cont: bool,
     /// Resume a session by ID or unique prefix.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", num_args=0..=1, default_missing_value="")]
     resume: Option<String>,
     /// Start a new session from the selected history.
     #[arg(long, alias = "fork-session")]
@@ -64,19 +79,10 @@ struct Args {
 #[derive(Subcommand)]
 enum Action {
     /// Sign in with ChatGPT or store an API key.
-    Login {
-        #[arg(default_value="chatgpt",value_parser=["chatgpt","openai","anthropic"])]
-        service: String,
-        #[arg(long)]
-        key_env: Option<String>,
-        #[arg(long, default_value_t = 1455)]
-        port: u16,
-        #[arg(long)]
-        no_browser: bool,
-    },
+    Login(services::Login),
     /// Remove a locally stored account or API key.
     Logout {
-        #[arg(default_value="chatgpt",value_parser=["chatgpt","openai","anthropic"])]
+        #[arg(default_value = "chatgpt")]
         service: String,
         #[arg(long)]
         key_env: Option<String>,
@@ -84,11 +90,30 @@ enum Action {
     /// Show credential availability without making a request.
     Status,
     /// List models advertised by the configured endpoint.
-    Models,
+    Models {
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        catalog_url: Option<String>,
+    },
     /// Send a small live request to the configured model.
-    Check,
+    Check { service: Option<String> },
     /// Check Bash and the local configuration.
     Doctor,
+    /// Serve Agent Client Protocol v1 over stdin/stdout for editor clients.
+    Acp,
+    #[command(name = "__copilot", hide = true)]
+    CopilotWorker,
+    /// Inspect or verify recorded model requests.
+    Trace {
+        id: Option<String>,
+        #[arg(long)]
+        request: Option<u64>,
+        #[arg(long)]
+        verify: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// List skill files available to this project.
     Skills,
     /// Manage and call MCP tool servers over stdio or HTTP.
@@ -111,7 +136,21 @@ enum Action {
         limit: usize,
     },
     /// Aggregate recorded session token counts.
-    Stats,
+    Stats {
+        #[arg(long, default_value_t = 7.0)]
+        days: f64,
+        #[arg(long)]
+        by_model: bool,
+    },
+    /// Clean expired trash and unreferenced session data.
+    Gc {
+        #[arg(long, default_value_t = 30.0)]
+        days: f64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Upgrade an installation made with Cargo.
+    Update,
 }
 #[derive(Subcommand)]
 enum SessionCommand {
@@ -160,6 +199,13 @@ fn config(home: &Path, args: &Args, need_model: bool) -> Result<Config> {
         c.model = "(model discovery)".into()
     }
     c.resolve()?;
+    let catalog = settings::optional(&home.join("models.json"))?;
+    if c.pricing_per_token.is_null() {
+        c.pricing_per_token = catalog["models"][&c.model]["pricing"].clone();
+    }
+    if c.context_window.is_none() {
+        c.context_window = catalog["models"][&c.model]["context_window"].as_u64();
+    }
     Ok(c)
 }
 fn confirm(prompt: &str) -> Result<bool> {
@@ -225,61 +271,105 @@ fn export(home: &Path, id: &str, html: bool) -> Result<String> {
     }
     Ok(out)
 }
-fn key_name(service: &str) -> &str {
-    if service == "anthropic" {
-        "ANTHROPIC_API_KEY"
-    } else {
-        "OPENAI_API_KEY"
-    }
-}
 fn dispatch(action: &Action, home: &Path, cwd: &Path, args: &Args) -> Result<()> {
     match action {
-        Action::Login {
-            service,
-            key_env,
-            port,
-            no_browser,
-        } => {
-            if service == "chatgpt" && key_env.is_none() {
-                auth::login(home, *port, *no_browser)?
-            } else {
-                auth::key(home, key_env.as_deref().unwrap_or(key_name(service)), false)?
-            }
-        }
-        Action::Logout { service, key_env } => {
-            if service == "chatgpt" && key_env.is_none() {
-                auth::logout(home)?
-            } else {
-                auth::key(home, key_env.as_deref().unwrap_or(key_name(service)), true)?
-            }
-        }
+        Action::CopilotWorker => copilot::worker(home)?,
+        Action::Acp => acp::serve(home, args)?,
+        Action::Login(login) => login.run(home)?,
+        Action::Logout { service, key_env } => services::logout(home, service, key_env.as_deref())?,
         Action::Status => status(home)?,
         Action::Mcp { command } => mcp::run(home, command.as_ref())?,
-        Action::Models => {
+        Action::Trace {
+            id,
+            request,
+            verify,
+            output,
+        } => trace::show(
+            home,
+            cwd,
+            id.as_deref(),
+            *request,
+            *verify,
+            output.as_deref(),
+        )?,
+        Action::Models {
+            sync: true,
+            catalog_url,
+        } => {
+            println!(
+                "Synced {} model entries.",
+                catalog::sync(home, catalog_url.as_deref())?
+            );
+        }
+        Action::Models { .. } => {
             for m in provider::models(home, &config(home, args, false)?)? {
                 println!("{m}")
             }
         }
-        Action::Check => {
-            let c = config(home, args, true)?;
-            let http = provider::client(&c)?;
-            let id = uuid::Uuid::new_v4().to_string();
-            let endpoint = provider::Endpoint {
-                http: &http,
+        Action::Check { service } => {
+            let mut c = config(home, args, false)?;
+            if let Some(name) = service {
+                let preset = services::SERVICES
+                    .get(name)
+                    .context("unknown provider preset")?;
+                if args.provider.is_none() {
+                    c.provider = serde_json::from_value(preset["provider"].clone())?
+                }
+                if args.model.is_none() {
+                    c.model = preset["model"]
+                        .as_str()
+                        .unwrap_or(c.provider.model())
+                        .into();
+                }
+                if args.api_key_env.is_none() {
+                    c.api_key_env = preset["api_key_env"]
+                        .as_str()
+                        .unwrap_or(c.provider.key())
+                        .into();
+                }
+                if args.api_base.is_none() {
+                    c.api_base = preset["api_base"]
+                        .as_str()
+                        .unwrap_or(c.provider.api_base())
+                        .replace(
+                            "{region}",
+                            &std::env::var("AWS_REGION").unwrap_or("us-east-1".into()),
+                        );
+                }
+                ensure!(
+                    !c.api_base.contains('{'),
+                    "supply --api-base for this account-specific endpoint"
+                );
+                c.resolve()?;
+            }
+            match provider::models(home, &c) {
+                Ok(names) => println!("{} models listed", names.len()),
+                Err(e) => eprintln!("Model discovery: {e}"),
+            }
+            c.max_turns = 6;
+            let temp = tempfile::tempdir()?;
+            let project = temp.path().join("project");
+            fs::create_dir(&project)?;
+            let proof = uuid::Uuid::new_v4().to_string();
+            fs::write(project.join("check_token.txt"), &proof)?;
+            let mut s = session::Session::new(temp.path(), &project, c, false)?;
+            let cmd = "echo freehand-check && cat check_token.txt";
+            let allow = vec![cmd.to_owned()];
+            let runner = agent::Run {
                 home,
-                config: &c,
-                id: &id,
+                allowed: &allow,
+                interactive: false,
+                json: false,
             };
-            let r = endpoint.request(
-                "Answer the user directly.",
-                &[c.provider.message("Reply with OK.", false)],
-                |_| {},
-            )?;
+            let reply=runner.turn(&mut s,&format!("Call bash with exactly this command: {cmd}. Then respond with the check token you read."),&content::Content::default())?;
             ensure!(
-                r.calls.is_empty() && !r.text.is_empty(),
-                "check received no final text"
+                reply.contains(&proof),
+                "the model did not return the token from the Bash tool result"
             );
-            println!("{}", r.text);
+            println!(
+                "Verified model request, Bash tool call and result round trip ({} calls).",
+                s.meter.turn
+            );
         }
         Action::Doctor => {
             let _ = config(home, args, false)?;
@@ -342,22 +432,34 @@ fn dispatch(action: &Action, home: &Path, cwd: &Path, args: &Args) -> Result<()>
                     let _guard = settings::lock(&e.dir, "session.lock", false)?;
                     let trash = home.join("trash");
                     fs::create_dir_all(&trash)?;
+                    settings::write(&e.dir.join(".trashed-at"), b"")?;
                     fs::rename(&e.dir, trash.join(e.id))?;
                 }
             }
         },
-        Action::Stats => {
-            let mut total = (0, 0, 0);
-            for e in session::entries(home)? {
-                let v = settings::optional(&e.dir.join(".state/meta.json"))?;
-                total.0 += v["turn"].as_u64().unwrap_or(0);
-                total.1 += v["input_tokens"].as_u64().unwrap_or(0);
-                total.2 += v["output_tokens"].as_u64().unwrap_or(0);
-            }
-            println!(
-                "{} model calls, {} input tokens, {} output tokens",
-                total.0, total.1, total.2
+        Action::Stats { days, by_model } => maintenance::stats(home, *days, *by_model)?,
+        Action::Gc { days, dry_run } => maintenance::gc(home, *days, *dry_run)?,
+        Action::Update => {
+            let exe = std::env::current_exe()?;
+            let root = exe
+                .parent()
+                .and_then(Path::parent)
+                .context("cannot locate installation root")?;
+            ensure!(
+                root.join(".crates.toml").is_file(),
+                "update this standalone binary from the latest workflow artifact, or rebuild the source checkout with Cargo"
             );
+            let status = Command::new("cargo")
+                .args([
+                    "install",
+                    "--locked",
+                    "--git",
+                    env!("CARGO_PKG_REPOSITORY"),
+                    "--root",
+                ])
+                .arg(root)
+                .status()?;
+            ensure!(status.success(), "Cargo update failed");
         }
     }
     Ok(())
@@ -370,10 +472,33 @@ fn run(args: &Args) -> Result<u8> {
         return Ok(0);
     }
     let mut task = args.task.clone();
+    let mut content = content::Content::default();
     if task.as_deref() == Some("-") {
         let mut s = String::new();
-        io::stdin().read_to_string(&mut s)?;
-        task = Some(s);
+        if args.content_blocks {
+            io::stdin().read_line(&mut s)?;
+            std::thread::spawn(|| {
+                let mut b = [0; 1];
+                let _ = io::stdin().read(&mut b);
+                if shell::IN_COMMAND.load(Ordering::SeqCst) {
+                    shell::INTERRUPTED.store(true, Ordering::SeqCst)
+                } else {
+                    std::process::exit(130)
+                }
+            });
+        } else {
+            io::stdin().read_to_string(&mut s)?;
+        }
+        if args.content_blocks {
+            content = content::Content::parse(&serde_json::from_str(&s)?)?;
+            task = Some(if content.text.trim().is_empty() {
+                "[Attached image]".into()
+            } else {
+                content.text.clone()
+            });
+        } else {
+            task = Some(s);
+        }
     }
     if let Some(s) = &task {
         ensure!(!s.trim().is_empty(), "no task supplied")
@@ -385,9 +510,11 @@ fn run(args: &Args) -> Result<u8> {
             "use -p TASK or -p - for non-interactive input"
         )
     }
-    let prior = if let Some(id) = &args.resume {
+    let prior = if let Some(id) = args.resume.as_deref().filter(|s| !s.is_empty()) {
         Some(session::find(&home, id)?)
-    } else if args.cont || args.fork {
+    } else if interactive && args.resume.as_deref() == Some("") {
+        terminal::pick(&home, &cwd, false)?
+    } else if args.cont || args.fork || args.resume.is_some() {
         session::entries(&home)?.into_iter().find(|e| e.cwd == cwd)
     } else {
         None
@@ -414,7 +541,25 @@ fn run(args: &Args) -> Result<u8> {
     } else {
         ensure!(!args.fork, "no session to fork");
         let c = config(&home, args, true)?;
-        auth::credential(&home, &c)?;
+        if !interactive {
+            auth::credential(&home, &c)?;
+        } else if (cwd.join("AGENTS.md").is_file()
+            || cwd.join("CLAUDE.md").is_file()
+            || cwd.join(".agents").is_dir()
+            || cwd.join(".freehand").is_dir())
+            && settings::optional(&home.join("config.json"))?["projects"]
+                [context::root(&cwd).to_string_lossy().as_ref()]
+            .is_null()
+        {
+            dispatch(
+                &Action::Trust {
+                    revoke: !confirm("Trust this project's instructions and skills?")?,
+                },
+                &home,
+                &cwd,
+                args,
+            )?;
+        }
         session::Session::new(&home, &cwd, c, context::trusted(&home, &cwd)?)?
     };
     let runner = agent::Run {
@@ -423,6 +568,7 @@ fn run(args: &Args) -> Result<u8> {
         interactive,
         json: args.json,
     };
+    hooks::event(&home, &session, "on_session_start", json!({}))?;
     runner.event(json!({"type":"session","schema":1,"id":session.id,"path":session.dir,"version":env!("CARGO_PKG_VERSION"),"resumed":resumed}));
     if interactive {
         eprintln!("Freehand • {} • /help for commands", session.config.model);
@@ -430,17 +576,19 @@ fn run(args: &Args) -> Result<u8> {
     if interactive && !args.message.is_empty() {
         task = Some(args.message.join(" "));
     }
+    let mut editor = interactive
+        .then(|| terminal::line_editor(&home, &session))
+        .transpose()?;
     loop {
         let text = if let Some(s) = task.take() {
             s
         } else {
-            eprint!("> ");
-            io::stderr().flush()?;
-            let mut s = String::new();
-            if io::stdin().read_line(&mut s)? == 0 {
+            let Some(text) =
+                terminal::input(editor.as_mut().context("missing terminal")?, &session)?
+            else {
                 break;
-            }
-            s
+            };
+            text
         };
         let text = text.trim();
         if text.is_empty() {
@@ -449,19 +597,117 @@ fn run(args: &Args) -> Result<u8> {
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         let skill;
         let text = match cmd {
-            "/quit" | "/exit" if interactive => break,
-            "/help" if interactive => {
-                eprintln!(
-                    "/help /quit /status /context /model NAME /skills /export /new /init /review"
+            "/resume" if interactive => {
+                let selected = if arg.is_empty() {
+                    terminal::pick(&home, &session.cwd, false)?
+                } else {
+                    Some(session::find(&home, arg)?)
+                };
+                if let Some(e) = selected.filter(|e| e.id != session.id) {
+                    session = session::Session::open(e)?;
+                    editor = Some(terminal::line_editor(&home, &session)?);
+                }
+                continue;
+            }
+            "/fork" | "/branch" if interactive => {
+                let mut copy = session::Session::new(
+                    &home,
+                    &session.cwd,
+                    session.config.clone(),
+                    session.trusted,
+                )?;
+                copy.items = session.items.clone();
+                copy.meter = session.meter.clone();
+                copy.persist()?;
+                session = copy;
+                editor = Some(terminal::line_editor(&home, &session)?);
+                println!("Forked into {}", session.id);
+                continue;
+            }
+            "/rename" if interactive => {
+                if arg.is_empty() {
+                    eprintln!("Use /rename TITLE");
+                    continue;
+                }
+                let p = session.dir.join("session.json");
+                let mut meta = settings::read(&p)?;
+                meta["title"] = json!(arg);
+                settings::save(&p, &meta)?;
+                continue;
+            }
+            "/effort" if interactive => {
+                if matches!(arg, "none" | "low" | "medium" | "high" | "xhigh" | "max") {
+                    session.config.reasoning_effort = Some(arg.into());
+                    settings::save(&session.dir.join("config.json"), &session.config)?;
+                }
+                println!(
+                    "{}",
+                    session
+                        .config
+                        .reasoning_effort
+                        .as_deref()
+                        .unwrap_or("default")
                 );
                 continue;
             }
-            "/status" if interactive => {
+            "/copy" if interactive => {
+                if let Err(e) = terminal::copy(&session, arg) {
+                    eprintln!("{e:#}")
+                }
+                continue;
+            }
+            "/vim" | "/mouse" | "/theme" | "/thinking" if interactive => {
+                if let Err(e) = terminal::display_setting(&home, cmd, arg) {
+                    eprintln!("{e:#}")
+                }
+                editor = Some(terminal::line_editor(&home, &session)?);
+                continue;
+            }
+            "/login" | "/logout" | "/mcp" if interactive => {
+                let mut words = vec![String::from("freehand"), cmd[1..].to_owned()];
+                if cmd == "/mcp" && !arg.is_empty() {
+                    words.push("tools".into())
+                }
+                words.extend(shell_words::split(arg)?);
+                match Args::try_parse_from(words) {
+                    Ok(other) => {
+                        if let Some(action) = &other.action
+                            && let Err(e) = dispatch(action, &home, &session.cwd, &other)
+                        {
+                            eprintln!("{e:#}")
+                        }
+                    }
+                    Err(e) => eprintln!("{e}"),
+                }
+                continue;
+            }
+            "/undo" if interactive => {
+                match snapshots::undo(&mut session) {
+                    Ok(n) => println!("Restored {n} paths."),
+                    Err(e) => eprintln!("{e:#}"),
+                }
+                continue;
+            }
+            "/diff" if interactive => {
+                match snapshots::diff(&session, arg) {
+                    Ok(s) => print!("{s}"),
+                    Err(e) => eprintln!("{e:#}"),
+                }
+                continue;
+            }
+            "/quit" | "/exit" if interactive => break,
+            "/help" if interactive => {
+                eprintln!("{}", terminal::COMMANDS);
+                continue;
+            }
+            "/status" | "/usage" if interactive => {
                 eprintln!("{}\n{}", session.id, session.meter.line());
                 continue;
             }
             "/context" if interactive => {
-                println!("{}", session.dir.join("transcript.json").display());
+                if let Err(e) = terminal::edit(&session.dir.join("transcript.json")) {
+                    eprintln!("{e:#}")
+                }
                 continue;
             }
             "/model" if interactive => {
@@ -473,7 +719,21 @@ fn run(args: &Args) -> Result<u8> {
                 continue;
             }
             "/export" if interactive => {
-                print!("{}", export(&home, &session.id, false)?);
+                let path = if arg.is_empty() {
+                    session.dir.join("export.html")
+                } else {
+                    std::path::absolute(arg)?
+                };
+                settings::write(
+                    &path,
+                    export(
+                        &home,
+                        &session.id,
+                        path.extension().is_some_and(|v| v == "html"),
+                    )?
+                    .as_bytes(),
+                )?;
+                println!("{}", path.display());
                 continue;
             }
             "/skills" if interactive => {
@@ -489,13 +749,9 @@ fn run(args: &Args) -> Result<u8> {
                 )?;
                 continue;
             }
-            "/init" => "Read this project and write an AGENTS.md for future coding agents.",
-            "/review" => "Review the uncommitted changes in this repository.",
             s if s.starts_with('/') => {
-                if let Some(info) =
-                    context::skills(&home, &session.cwd, session.trusted)?.get(&s[1..])
-                {
-                    skill = format!("{}\n\n{arg}", fs::read_to_string(&info.path)?);
+                if let Some(expanded) = terminal::expand(&home, &session, s, arg)? {
+                    skill = expanded;
                     &skill
                 } else if interactive {
                     eprintln!("Unknown command. Use /help.");
@@ -506,7 +762,18 @@ fn run(args: &Args) -> Result<u8> {
             }
             _ => text,
         };
-        match runner.turn(&mut session, text) {
+        let snapshot = snapshots::start(&session)?;
+        let result = runner.turn(&mut session, text, &content);
+        hooks::event(
+            &home,
+            &session,
+            "post_turn",
+            json!({"status":if result.is_ok(){"done"}else{"error"},"summary":result.as_deref().unwrap_or("")}),
+        )?;
+        if let Some(p) = snapshot {
+            snapshots::finish(&session, &p)?;
+        }
+        match result {
             Ok(answer) => {
                 if args.json {
                     runner.event(json!({"type":"result","status":"done","summary":answer,"session":session.id,"model":session.config.model,"usage":session.meter}));

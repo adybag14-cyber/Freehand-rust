@@ -2,15 +2,10 @@ use crate::{
     auth,
     settings::{Config, Provider},
 };
-use anyhow::{Context, Result, bail, ensure};
-use reqwest::blocking::{Client, RequestBuilder, Response};
+use anyhow::{Context, Result, ensure};
+use reqwest::blocking::{Client, RequestBuilder};
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader},
-    path::Path,
-    thread,
-    time::Duration,
-};
+use std::{io::BufReader, path::Path, thread, time::Duration};
 
 pub struct Call {
     pub id: String,
@@ -18,6 +13,7 @@ pub struct Call {
     pub args: Value,
 }
 pub struct Reply {
+    pub incomplete: bool,
     pub items: Vec<Value>,
     pub calls: Vec<Call>,
     pub text: String,
@@ -30,7 +26,7 @@ impl Provider {
                 json!({"type":"message","role":if note {"developer"} else {"user"},
                 "content":[{"type":"input_text","text":text}]})
             }
-            Self::OpenaiChat => json!({"role":"user","content":text}),
+            Self::OpenaiChat | Self::Copilot => json!({"role":"user","content":text}),
             Self::Anthropic => json!({"role":"user","content":[{"type":"text","text":text}]}),
         }
     }
@@ -40,7 +36,7 @@ impl Provider {
                 .iter()
                 .map(|(id, text)| json!({"type":"function_call_output","call_id":id,"output":text}))
                 .collect(),
-            Self::OpenaiChat => outputs
+            Self::OpenaiChat | Self::Copilot => outputs
                 .iter()
                 .map(|(id, text)| json!({"role":"tool","tool_call_id":id,"content":text}))
                 .collect(),
@@ -52,7 +48,7 @@ impl Provider {
     pub fn image_part(self) -> &'static str {
         match self {
             Self::OpenaiResponses => "an input_image part",
-            Self::OpenaiChat => "an image_url part",
+            Self::OpenaiChat | Self::Copilot => "an image_url part",
             Self::Anthropic => "an image block",
         }
     }
@@ -73,7 +69,8 @@ fn tool() -> Value {
     t["description"] = json!(t["description"].as_str().unwrap().replace("{user}", &user));
     t
 }
-fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, stream: bool) -> (String, Value) {
+fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, plan: bool) -> (String, Value) {
+    let stream = config.stream || plan;
     let t = tool();
     let (route, mut body) = match config.provider {
         Provider::OpenaiResponses => {
@@ -96,19 +93,22 @@ fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, stream: bool) 
             if let Some(tier) = &config.service_tier {
                 b["service_tier"] = json!(tier);
             }
-            if let Some(n) = config.max_output_tokens.filter(|_| !stream) {
+            if let Some(n) = config.max_output_tokens.filter(|_| !plan) {
                 b["max_output_tokens"] = json!(n);
             }
             ("responses", b)
         }
-        Provider::OpenaiChat => {
+        Provider::OpenaiChat | Provider::Copilot => {
             let mut msgs = vec![json!({"role":"system","content":prompt})];
             msgs.extend_from_slice(items);
             let mut f = t;
             f.as_object_mut().unwrap().remove("type");
-            let mut b = json!({"model":config.model,"messages":msgs,"tools":[{"type":"function","function":f}],"stream":false});
+            let mut b = json!({"model":config.model,"messages":msgs,"tools":[{"type":"function","function":f}],"stream":stream});
             if let Some(n) = config.max_output_tokens {
                 b["max_tokens"] = json!(n);
+            }
+            if stream {
+                b["stream_options"] = json!({"include_usage":true});
             }
             ("chat/completions", b)
         }
@@ -122,10 +122,40 @@ fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, stream: bool) 
             (
                 route,
                 json!({"model":config.model,"max_tokens":config.max_output_tokens.unwrap_or(16384),
-                "system":prompt,"messages":items,"tools":[tool]}),
+                "system":prompt,"messages":items,"tools":[tool],"stream":stream}),
             )
         }
     };
+    if config.provider == Provider::OpenaiChat {
+        body.as_object_mut()
+            .unwrap()
+            .extend(crate::effort::chat(config).as_object().unwrap().clone());
+    }
+    if config.provider == Provider::Anthropic {
+        let old = [
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "claude-opus-4-1",
+            "claude-opus-4-0",
+            "claude-3",
+        ]
+        .iter()
+        .any(|id| config.model.contains(id));
+        body["max_tokens"] =
+            json!(
+                config
+                    .max_output_tokens
+                    .unwrap_or(if old { 64000 } else { 128000 })
+            );
+        if !old {
+            let effort = config.reasoning_effort.as_deref().unwrap_or("medium");
+            body["thinking"] = json!({"type":if effort=="none"{"disabled"}else{"adaptive"}});
+            if effort != "none" {
+                body["output_config"] = json!({"effort":effort});
+            }
+        }
+    }
     if config.provider == Provider::OpenaiChat
         && let Some(extra) = config.request_extra.as_object()
     {
@@ -135,13 +165,24 @@ fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, stream: bool) 
             }
         }
     }
+    if config.provider == Provider::Anthropic && config.auth == "google" {
+        let mut url = reqwest::Url::parse(&config.api_base).expect("validated endpoint");
+        let model = format!("{}:rawPredict", config.model);
+        url.path_segments_mut()
+            .expect("HTTP URL")
+            .pop_if_empty()
+            .extend(["publishers", "anthropic", "models", model.as_str()]);
+        body.as_object_mut().unwrap().remove("model");
+        body["anthropic_version"] = json!("vertex-2023-10-16");
+        return (url.to_string(), body);
+    }
     (
         format!("{}/{route}", config.api_base.trim_end_matches('/')),
         body,
     )
 }
-fn authorize(req: RequestBuilder, provider: Provider, key: Option<&str>) -> RequestBuilder {
-    if provider == Provider::Anthropic {
+fn authorize(req: RequestBuilder, config: &Config, key: Option<&str>) -> RequestBuilder {
+    if config.provider == Provider::Anthropic && config.auth != "google" {
         let req = req.header("anthropic-version", "2023-06-01");
         return if let Some(key) = key {
             req.header("x-api-key", key)
@@ -185,6 +226,9 @@ fn plain(v: &Value) -> String {
 }
 fn parse(provider: Provider, v: Value) -> Result<Reply> {
     let mut r = Reply {
+        incomplete: v["status"] == "incomplete"
+            || v["choices"][0]["finish_reason"] == "length"
+            || v["stop_reason"] == "max_tokens",
         items: Vec::new(),
         calls: Vec::new(),
         text: String::new(),
@@ -193,7 +237,7 @@ fn parse(provider: Provider, v: Value) -> Result<Reply> {
     match provider {
         Provider::OpenaiResponses => {
             ensure!(
-                v["status"].is_null() || v["status"] == "completed",
+                v["status"].is_null() || v["status"] == "completed" || v["status"] == "incomplete",
                 "provider did not complete the response ({})",
                 v["status"]
             );
@@ -213,10 +257,10 @@ fn parse(provider: Provider, v: Value) -> Result<Reply> {
                 r.items.push(it.clone());
             }
         }
-        Provider::OpenaiChat => {
+        Provider::OpenaiChat | Provider::Copilot => {
             let choice = &v["choices"][0];
             ensure!(
-                choice["finish_reason"] != "length" && choice["finish_reason"] != "content_filter",
+                choice["finish_reason"] != "content_filter",
                 "incomplete Chat Completions reply"
             );
             let msg = choice.get("message").context("missing assistant message")?;
@@ -230,7 +274,7 @@ fn parse(provider: Provider, v: Value) -> Result<Reply> {
         }
         Provider::Anthropic => {
             ensure!(
-                v["type"] == "message" && v["stop_reason"] != "max_tokens",
+                v["type"] == "message" && v["stop_reason"] != "refusal",
                 "incomplete Anthropic reply"
             );
             let blocks = v["content"]
@@ -247,41 +291,6 @@ fn parse(provider: Provider, v: Value) -> Result<Reply> {
         }
     }
     Ok(r)
-}
-fn stream(response: Response, event: &mut impl FnMut(Value)) -> Result<Value> {
-    let mut data = String::new();
-    for line in BufReader::new(response)
-        .lines()
-        .chain(std::iter::once(Ok(String::new())))
-    {
-        let line = line?;
-        if let Some(value) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n')
-            }
-            data.push_str(value.trim_start());
-        } else if line.is_empty() && !data.is_empty() {
-            if data == "[DONE]" {
-                break;
-            }
-            let value: Value = serde_json::from_str(&data)?;
-            data.clear();
-            match value["type"].as_str() {
-                Some("response.completed") => return Ok(value["response"].clone()),
-                Some("response.output_text.delta") => {
-                    event(json!({"type":"text","delta":value["delta"]}))
-                }
-                Some("response.reasoning_summary_text.delta") => {
-                    event(json!({"type":"reasoning","delta":value["delta"]}))
-                }
-                Some("response.failed" | "response.incomplete" | "error") => {
-                    bail!("stream ended with {}", value["type"])
-                }
-                _ => {}
-            }
-        }
-    }
-    bail!("response stream closed before completion")
 }
 #[derive(Debug)]
 pub struct HttpFailure(pub u16);
@@ -305,20 +314,42 @@ impl Endpoint<'_> {
         items: &[Value],
         mut event: impl FnMut(Value),
     ) -> Result<Reply> {
+        self.with_tools(prompt, items, true, &mut event)
+    }
+    pub fn with_tools(
+        &self,
+        prompt: &str,
+        items: &[Value],
+        tools: bool,
+        mut event: impl FnMut(Value),
+    ) -> Result<Reply> {
         let c = self.config;
+        if c.provider == Provider::Copilot {
+            let request = json!({"op":"call","prompt":prompt,"model":c.model,"items":items,"effort":c.reasoning_effort,"tools":if tools{vec![tool()]}else{vec![]}});
+            let reply = crate::copilot::invoke(self.home, request, &mut event)?;
+            return parse(Provider::Copilot, reply);
+        }
         let (key, plan) = auth::credential(self.home, c)?;
-        let (url, body) = wire(
-            c,
-            prompt,
-            items,
-            self.id,
-            plan || c.provider == Provider::OpenaiResponses,
-        );
+        let (url, mut body) = wire(c, prompt, items, self.id, plan);
+        if !tools {
+            body.as_object_mut().unwrap().remove("tools");
+            body.as_object_mut().unwrap().remove("parallel_tool_calls");
+        }
         for attempt in 0..=c.request_max_retries {
-            let request = authorize(self.http.post(&url), c.provider, key.as_deref())
+            let record = crate::trace::Attempt::begin(self.home, self.id, &body)?;
+            let request = authorize(self.http.post(&url), c, key.as_deref())
                 .header("session_id", self.id)
                 .json(&body);
             let result = request.send();
+            if let Some(t) = &record {
+                match &result {
+                    Err(_) => t.finish(json!({"status":"connection error"}))?,
+                    Ok(r) if !r.status().is_success() => {
+                        t.finish(json!({"status":"HTTP error","code":r.status().as_u16()}))?
+                    }
+                    _ => {}
+                }
+            }
             let delay = Duration::from_secs(1u64 << attempt.min(4));
             match result {
                 Ok(resp) if resp.status().is_success() => {
@@ -328,10 +359,13 @@ impl Endpoint<'_> {
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|v| v.starts_with("text/event-stream"));
                     let v = if sse {
-                        stream(resp, &mut event)?
+                        crate::streams::read(BufReader::new(resp), c.provider, &mut event)?
                     } else {
                         resp.json()?
                     };
+                    if let Some(t) = &record {
+                        t.finish(json!({"status":"received","response":v}))?;
+                    }
                     let reply = parse(c.provider, v)?;
                     if !sse && !reply.text.is_empty() {
                         event(json!({"type":"text","delta":reply.text}))
@@ -384,24 +418,30 @@ impl Endpoint<'_> {
     }
 }
 pub fn models(home: &Path, c: &Config) -> Result<Vec<String>> {
+    if c.provider == Provider::Copilot {
+        return Ok(serde_json::from_value(crate::copilot::invoke(
+            home,
+            json!({"op":"models"}),
+            |_| {},
+        )?)?);
+    }
     let (key, _) = auth::credential(home, c)?;
     let mut base = c.api_base.trim_end_matches('/').to_owned();
     if c.provider == Provider::Anthropic && !base.ends_with("/v1") {
         base.push_str("/v1")
     }
-    let v: Value = authorize(
-        client(c)?.get(format!("{base}/models")),
-        c.provider,
-        key.as_deref(),
-    )
-    .send()?
-    .error_for_status()?
-    .json()?;
-    let mut models: Vec<String> = v["data"]
+    let v: Value = authorize(client(c)?.get(format!("{base}/models")), c, key.as_deref())
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let list = v["models"]
         .as_array()
-        .context("expected model list")?
+        .or_else(|| v["data"].as_array())
+        .context("expected model list")?;
+    let mut models: Vec<String> = list
         .iter()
-        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .filter(|m| m["visibility"].as_str().unwrap_or("list") == "list")
+        .filter_map(|m| m["slug"].as_str().or(m["id"].as_str()).map(str::to_owned))
         .collect();
     models.sort();
     Ok(models)

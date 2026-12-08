@@ -78,12 +78,79 @@ fn excerpt(path: &Path, limit: usize) -> Result<String> {
         String::from_utf8_lossy(&end)
     ))
 }
+fn filter_environment(cmd: &mut Command, policy: &serde_json::Value) -> Result<()> {
+    if !policy.is_object() {
+        return Ok(());
+    }
+    let patterns = |name: &str| -> Result<globset::GlobSet> {
+        let mut set = globset::GlobSetBuilder::new();
+        if let Some(list) = policy[name].as_array() {
+            for s in list.iter().filter_map(|v| v.as_str()) {
+                set.add(
+                    globset::GlobBuilder::new(s)
+                        .case_insensitive(true)
+                        .build()?,
+                );
+            }
+        }
+        Ok(set.build()?)
+    };
+    let exclude = patterns("exclude")?;
+    let only = patterns("include_only")?;
+    let core = [
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LOGNAME",
+        "PATH",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "USER",
+        "TZ",
+        "FREEHAND_HOME",
+        "FREEHAND_SESSION",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+    ];
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        let upper = key.to_uppercase();
+        if policy["inherit"] == "none"
+            || (policy["inherit"] == "core" && !core.contains(&upper.as_str()))
+        {
+            continue;
+        }
+        if policy["ignore_default_excludes"] == false
+            && ["KEY", "TOKEN", "SECRET"].iter().any(|s| upper.contains(s))
+        {
+            continue;
+        }
+        if exclude.is_match(key.as_ref()) || (!only.is_empty() && !only.is_match(key.as_ref())) {
+            continue;
+        }
+        cmd.env(k, v);
+    }
+    if let Some(values) = policy["set"].as_object() {
+        for (k, v) in values {
+            if let Some(s) = v.as_str() {
+                cmd.env(k, s);
+            }
+        }
+    }
+    Ok(())
+}
 pub fn run(
     command: &str,
     cwd: &Path,
     session: &Path,
     timeout: u64,
     limit: usize,
+    policy: &serde_json::Value,
 ) -> Result<String> {
     let logdir = session.join("log");
     fs::create_dir_all(&logdir)?;
@@ -91,6 +158,7 @@ pub fn run(
     let out = File::create(&log)?;
     let err = out.try_clone()?;
     let mut cmd = Command::new(bash());
+    filter_environment(&mut cmd, policy)?;
     cmd.args(["-lc", command])
         .current_dir(cwd)
         .env("FREEHAND_SESSION", display_path(session))

@@ -81,14 +81,48 @@ impl Run<'_> {
                 return Ok("User declined the command; nothing was run.".into());
             }
         }
-        let result = shell::run(cmd, &s.cwd, &s.dir, seconds, s.config.tool_output_max_chars);
+        if let Some(reason) = crate::hooks::event(self.home, s, "pre_bash", json!({"command":cmd}))?
+        {
+            return Ok(format!("Command blocked by pre_bash hook: {reason}"));
+        }
+        let start = std::time::Instant::now();
+        let result = shell::run(
+            cmd,
+            &s.cwd,
+            &s.dir,
+            seconds,
+            s.config.tool_output_max_chars,
+            &s.config.shell_environment_policy,
+        );
+        let code = result
+            .as_ref()
+            .ok()
+            .and_then(|s| {
+                s.strip_prefix("[exit code ")?
+                    .split(']')
+                    .next()?
+                    .parse::<i64>()
+                    .ok()
+            })
+            .unwrap_or(-1);
+        crate::hooks::event(
+            self.home,
+            s,
+            "post_bash",
+            json!({"command":cmd,"exit_code":code,"duration_s":start.elapsed().as_secs_f64()}),
+        )?;
         if shell::INTERRUPTED.load(Ordering::Relaxed) {
             bail!("interrupted")
         }
         Ok(result.unwrap_or_else(|e| format!("bash failed: {e:#}")))
     }
 
-    pub fn turn(&self, s: &mut Session, task: &str) -> Result<String> {
+    pub fn turn(
+        &self,
+        s: &mut Session,
+        task: &str,
+        content: &crate::content::Content,
+    ) -> Result<String> {
         ensure!(!task.trim().is_empty(), "task is empty");
         s.edit(&mut |v| self.event(v))?;
         // A previous process may have died during a shell call. Never re-run a pending command.
@@ -107,7 +141,8 @@ impl Run<'_> {
         } else {
             task.to_owned()
         };
-        let user = s.config.provider.message(&text, false);
+        let mut user = s.config.provider.message(&text, false);
+        content.append_images(s.config.provider, &mut user);
         if let Some(good) = &mut s.last_good {
             good.push(user.clone());
             settings::save(&s.dir.join(".state/rollback.json"), good)?;
@@ -125,12 +160,23 @@ impl Run<'_> {
             id: &session_id,
             http: &http,
         };
-        let prompt = fs::read_to_string(s.dir.join("prompt.md"))?
+        let mut prompt = fs::read_to_string(s.dir.join("prompt.md"))?
             .replace(
                 "{transcript_path}",
                 &shell::display_path(&s.dir.join("transcript.json")),
             )
             .replace("{image_part}", cfg.provider.image_part());
+        let progress = cfg.progress_updates.unwrap_or(self.interactive);
+        if self.interactive {
+            prompt.push_str(crate::compaction::note("interactive"));
+        }
+        if progress {
+            prompt.push_str(crate::compaction::note("progress"));
+        }
+        let mut silent = 0;
+        let mut reminders = 0;
+        let mut since = std::time::Instant::now();
+        let mut overflow = false;
         let start = s.meter.turn;
         let mut empty = 0;
         loop {
@@ -149,6 +195,23 @@ impl Run<'_> {
                 );
             }
             s.edit(&mut |v| self.event(v))?;
+            if !overflow {
+                crate::compaction::compact(s, &endpoint, false, |v| self.event(v))?;
+            }
+            if progress
+                && silent > 0
+                && reminders < 3
+                && (silent >= 5 || since.elapsed().as_secs() >= 60)
+            {
+                s.items.push(
+                    cfg.provider
+                        .message(crate::compaction::note("reminder"), true),
+                );
+                s.persist()?;
+                reminders += 1;
+                silent = 0;
+                since = std::time::Instant::now();
+            }
             self.event(json!({"type":"model_call","turn":s.meter.turn+1}));
             let reply = match endpoint.request(&prompt, &s.items, |v| self.event(v)) {
                 Ok(r) => r,
@@ -165,9 +228,27 @@ impl Run<'_> {
                     s.accept()?;
                     continue;
                 }
+                Err(e)
+                    if !overflow
+                        && (e.to_string().contains("context_length_exceeded")
+                            || e.to_string().contains("context length")
+                            || e.to_string().contains("context window"))
+                        && crate::compaction::compact(s, &endpoint, true, |v| self.event(v))? =>
+                {
+                    overflow = true;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             s.accept()?;
+            overflow = false;
+            if reply.text.trim().is_empty() {
+                silent += 1
+            } else {
+                silent = 0;
+                reminders = 0;
+                since = std::time::Instant::now();
+            }
             s.meter.account(&cfg, &reply.usage);
             let has_calls = !reply.calls.is_empty();
             let mut tail = reply.items;
@@ -182,9 +263,9 @@ impl Run<'_> {
                 }
                 tail.extend(cfg.provider.results(&outputs));
             }
-            let done = !has_calls && !reply.text.trim().is_empty();
+            let done = !reply.incomplete && !has_calls && !reply.text.trim().is_empty();
             s.edit(&mut |v| self.event(v))?;
-            if !done && !has_calls {
+            if !done && !has_calls && !reply.incomplete {
                 empty += 1;
                 s.persist()?;
                 if empty >= 3 {
@@ -196,6 +277,9 @@ impl Run<'_> {
                 continue;
             }
             empty = 0;
+            if reply.incomplete {
+                tail.push(cfg.provider.message("[harness] the response reached its output limit. Continue from where it ended.",true));
+            }
             tail.push(cfg.provider.message(&s.meter.line(), true));
             if let Some(good) = &mut s.last_good {
                 good.extend(tail.iter().cloned());
