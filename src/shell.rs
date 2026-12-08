@@ -167,6 +167,15 @@ fn filter_environment(cmd: &mut Command, policy: &serde_json::Value) -> Result<(
     }
     Ok(())
 }
+pub struct Output {
+    pub code: i32,
+    pub text: String,
+}
+impl std::fmt::Display for Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
 pub fn run(
     command: &str,
     cwd: &Path,
@@ -174,7 +183,7 @@ pub fn run(
     timeout: u64,
     limit: usize,
     policy: &serde_json::Value,
-) -> Result<String> {
+) -> Result<Output> {
     let logdir = session.join("log");
     fs::create_dir_all(&logdir)?;
     let log = logdir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
@@ -198,9 +207,13 @@ pub fn run(
         .group_spawn()
         .context("launch Bash (on Windows install Git for Windows or set FREEHAND_BASH)")?;
     let start = Instant::now();
-    let status = loop {
+    let (code, status) = loop {
         if let Some(exit) = process.try_wait()? {
-            break format!("exit code {}", exit.code().unwrap_or(-1));
+            let code = exit.code().unwrap_or(-1);
+            break (
+                code,
+                format!("[exit {code}, {:.1}s]", start.elapsed().as_secs_f64()),
+            );
         }
         let interrupted = INTERRUPTED.load(Ordering::Relaxed);
         if interrupted || start.elapsed() >= Duration::from_secs(timeout) {
@@ -209,9 +222,15 @@ pub fn run(
             if interrupted {
                 bail!("interrupted");
             }
-            break format!("timed out after {timeout}s");
+            break (124, format!("[killed after {timeout}s timeout]"));
         }
         thread::sleep(Duration::from_millis(20));
     };
-    Ok(format!("[{status}]\n{}", excerpt(&log, limit)?))
+    let output = excerpt(&log, limit)?;
+    let text = if output.trim().is_empty() {
+        status
+    } else {
+        format!("{}\n{status}", output.trim_end_matches('\n'))
+    };
+    Ok(Output { code, text })
 }

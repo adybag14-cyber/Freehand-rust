@@ -101,9 +101,13 @@ mod native {
         ensure!(
             v["failClosed"] == false
                 && unmanaged
-                && v["bypassPermissionsDisabled"] != true
-                && v["policyHelperFailure"] != true
-                && v["sandboxEnabledByUndeterminedPolicy"] != true,
+                && [
+                    "bypassPermissionsDisabled",
+                    "policyHelperFailure",
+                    "sandboxEnabledByUndeterminedPolicy"
+                ]
+                .iter()
+                .all(|key| v[*key].is_null() || v[*key] == false),
             "Copilot managed settings require an approved client"
         );
         Ok(())

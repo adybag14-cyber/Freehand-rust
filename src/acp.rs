@@ -161,7 +161,7 @@ fn stream_event(sid: &str, event: &Value, tool: &mut String) -> Result<()> {
             let output = event["result"].as_str().unwrap_or("");
             update(
                 sid,
-                json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":if output.starts_with("[exit code 0]"){"completed"}else{"failed"},"content":[{"type":"content","content":{"type":"text","text":output}}]}),
+                json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":if output.lines().last().is_some_and(|l|l.starts_with("[exit 0,")){"completed"}else{"failed"},"content":[{"type":"content","content":{"type":"text","text":output}}]}),
             )?;
         }
         _ => {}

@@ -1,4 +1,29 @@
 use super::*;
+
+#[test]
+fn compatible_gateway_catalog_and_numeric_tool_timeout() {
+    let s = Sandbox::new();
+    let catalog = Mock::new(vec![ok(
+        json!({"models":[{"name":"local-model"}],"data":[{"id":"fixture-model"}]}),
+    )]);
+    s.config("openai-chat", &catalog.base);
+    assert_eq!(success(s.run(&["models"])).trim(), "fixture-model");
+    catalog.finish();
+    let command = "printf numeric-timeout";
+    let mut call = tool_call(command, 2);
+    call["output"][0]["arguments"] =
+        json!(json!({"command":command,"timeout_s":"2","description":"Print fixture"}).to_string());
+    let model = Mock::new(vec![ok(call), ok(response_answer("ok"))]);
+    s.config("openai-responses", &model.base);
+    success(s.run(&["-p", "test", "--allow-command", command]));
+    let request = &model.finish()[1].1;
+    assert!(request["input"].as_array().unwrap().iter().any(|i| {
+        i["output"]
+            .as_str()
+            .is_some_and(|o| o.contains("numeric-timeout\n[exit 0,"))
+    }));
+}
+
 /// Extracted from the top-level parsers in microsoft/FreeHand 7c8013e, excluding the web workbench.
 #[test]
 fn upstream_terminal_commands_and_options_are_reachable() {

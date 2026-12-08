@@ -88,9 +88,15 @@ impl Run<'_> {
             return Ok("bash: expected a command string; nothing was run".into());
         };
         let seconds = match call.args.get("timeout_s") {
-            None => s.config.bash_timeout_s,
-            Some(v) => match v.as_u64() {
-                Some(n) if (1..=86400).contains(&n) => n,
+            None | Some(Value::Null) => s.config.bash_timeout_s,
+            Some(v) => match v.as_f64().map(f64::trunc).or_else(|| {
+                let s = v.as_str()?.trim();
+                s.bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| s.parse::<f64>().ok())
+                    .flatten()
+            }) {
+                Some(n) if (1.0..=86400.0).contains(&n) => n as u64,
                 _ => {
                     return Ok(
                         "bash: timeout_s must be between 1 and 86400 seconds; nothing was run"
@@ -137,17 +143,7 @@ impl Run<'_> {
             s.config.tool_output_max_chars,
             &s.config.shell_environment_policy,
         );
-        let code = result
-            .as_ref()
-            .ok()
-            .and_then(|s| {
-                s.strip_prefix("[exit code ")?
-                    .split(']')
-                    .next()?
-                    .parse::<i64>()
-                    .ok()
-            })
-            .unwrap_or(-1);
+        let code = result.as_ref().map(|v| v.code).unwrap_or(-1);
         crate::hooks::event(
             self.home,
             s,
@@ -157,7 +153,9 @@ impl Run<'_> {
         if shell::INTERRUPTED.load(Ordering::Relaxed) {
             bail!("interrupted")
         }
-        Ok(result.unwrap_or_else(|e| format!("bash failed: {e:#}")))
+        Ok(result
+            .map(|v| v.text)
+            .unwrap_or_else(|e| format!("bash failed: {e:#}")))
     }
 
     pub fn turn(
@@ -359,7 +357,9 @@ impl Run<'_> {
             if reply.incomplete {
                 tail.push(cfg.provider.message("[harness] the response reached its output limit. Continue from where it ended.",true));
             }
-            tail.push(cfg.provider.message(&s.meter.line(), true));
+            if cfg.status_line {
+                tail.push(cfg.provider.message(&s.meter.line(), true));
+            }
             if let Some(good) = &mut s.last_good {
                 good.extend(tail.iter().cloned());
                 settings::save(&s.dir.join(".state/rollback.json"), good)?;

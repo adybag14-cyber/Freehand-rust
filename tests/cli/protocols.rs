@@ -271,7 +271,7 @@ fn chat_stream_reassembles_fragmented_tool_calls() {
     assert!(
         mock.finish()[1].1["messages"]
             .to_string()
-            .contains("exit code 0")
+            .contains("[exit 0,")
     );
 }
 #[test]

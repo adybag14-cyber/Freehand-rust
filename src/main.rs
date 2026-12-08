@@ -400,7 +400,7 @@ fn dispatch(action: &Action, home: &Path, cwd: &Path, args: &Args) -> Result<()>
                 interactive: false,
                 json: false,
             };
-            let reply=runner.turn(&mut s,&format!("Call bash with exactly this command: {cmd}. Then respond with the check token you read."),&content::Content::default())?;
+            let reply=runner.turn(&mut s,&format!("Call the bash tool once with the exact command below. Set timeout_s to the number 30 and description to Read check token.\n{cmd}\nAfter reading the tool result, finish with the token as plain text."),&content::Content::default())?;
             ensure!(
                 reply.contains(&proof),
                 "the model did not return the token from the Bash tool result"

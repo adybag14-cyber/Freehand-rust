@@ -203,7 +203,7 @@ fn chat_and_anthropic_return_native_tool_messages() {
         let seen = mock.finish();
         assert!(seen[0].0.contains(path));
         let content = seen[1].1["messages"].to_string();
-        assert!(content.contains("checked") && content.contains("exit code 0"));
+        assert!(content.contains("checked") && content.contains("[exit 0,"));
         assert!(content.contains(if provider == "anthropic" {
             "tool_use_id"
         } else {
@@ -309,7 +309,7 @@ fn timeout_stops_descendants() {
     assert!(
         mock.finish()[1].1["input"]
             .to_string()
-            .contains("timed out after 1s")
+            .contains("[killed after 1s timeout]")
     );
     thread::sleep(Duration::from_secs(3));
     assert!(!s.cwd.join("late").exists());

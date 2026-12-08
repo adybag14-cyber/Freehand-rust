@@ -18,3 +18,7 @@ Reference revision [microsoft/FreeHand@7c8013e](https://github.com/microsoft/Fre
 | Additional interfaces | The selected scope is CLI. | Browser workbench and Electron desktop application are separate upstream products. |
 
 The upstream parser declares 15 top-level commands. The 14 terminal/editor commands in scope are exercised by the native command-surface test. The remaining command, `web`, launches the browser workbench. The regression suite runs with `cargo test --locked --features copilot-sdk`. It uses local models of the wire protocols and real subprocesses. A passing suite demonstrates these cases and does not certify full upstream parity.
+
+## Live Windows check
+
+With Ollama serving a cached Llama 3.2 model on CPU, Freehand ran an authorized Bash command that read a random token from a file. In the run with the model-facing status line disabled, the model sent a final reply but quoted different file contents. All fields in the Chat Completions request carrying the actual Bash result matched the request built by the pinned Microsoft adapter for the same prompt and transcript. This case passes tool execution and fails answer fidelity. The scripted protocol tests check both sides of successful tool exchanges independently.

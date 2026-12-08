@@ -524,15 +524,29 @@ pub fn models(home: &Path, c: &Config) -> Result<Vec<String>> {
         .send()?
         .error_for_status()?
         .json()?;
-    let list = v["models"]
-        .as_array()
-        .or_else(|| v["data"].as_array())
-        .context("expected model list")?;
-    let mut models: Vec<String> = list
-        .iter()
-        .filter(|m| m["visibility"].as_str().unwrap_or("list") == "list")
-        .filter_map(|m| m["slug"].as_str().or(m["id"].as_str()).map(str::to_owned))
-        .collect();
+    ensure!(
+        v["data"].is_array() || v["models"].is_array(),
+        "expected model list"
+    );
+    let mut models = Vec::new();
+    for field in ["data", "models"] {
+        for m in v[field].as_array().into_iter().flatten() {
+            if m["visibility"].as_str().unwrap_or("list") != "list" {
+                continue;
+            }
+            if let Some(id) = m["slug"]
+                .as_str()
+                .or(m["id"].as_str())
+                .or(m["model"].as_str())
+                .or(m["name"].as_str())
+            {
+                models.push(id.to_owned());
+            }
+        }
+        if !models.is_empty() {
+            break;
+        }
+    }
     models.sort();
     Ok(models)
 }
