@@ -1,0 +1,408 @@
+use crate::{
+    auth,
+    settings::{Config, Provider},
+};
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader},
+    path::Path,
+    thread,
+    time::Duration,
+};
+
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+pub struct Reply {
+    pub items: Vec<Value>,
+    pub calls: Vec<Call>,
+    pub text: String,
+    pub usage: Value,
+}
+impl Provider {
+    pub fn message(self, text: &str, note: bool) -> Value {
+        match self {
+            Self::OpenaiResponses => {
+                json!({"type":"message","role":if note {"developer"} else {"user"},
+                "content":[{"type":"input_text","text":text}]})
+            }
+            Self::OpenaiChat => json!({"role":"user","content":text}),
+            Self::Anthropic => json!({"role":"user","content":[{"type":"text","text":text}]}),
+        }
+    }
+    pub fn results(self, outputs: &[(String, String)]) -> Vec<Value> {
+        match self {
+            Self::OpenaiResponses => outputs
+                .iter()
+                .map(|(id, text)| json!({"type":"function_call_output","call_id":id,"output":text}))
+                .collect(),
+            Self::OpenaiChat => outputs
+                .iter()
+                .map(|(id, text)| json!({"role":"tool","tool_call_id":id,"content":text}))
+                .collect(),
+            Self::Anthropic => vec![
+                json!({"role":"user","content":outputs.iter().map(|(id,text)|json!({"type":"tool_result","tool_use_id":id,"content":text})).collect::<Vec<_>>()}),
+            ],
+        }
+    }
+    pub fn image_part(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "an input_image part",
+            Self::OpenaiChat => "an image_url part",
+            Self::Anthropic => "an image block",
+        }
+    }
+}
+pub fn client(config: &Config) -> Result<Client> {
+    Ok(Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("freehand-rust/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_millis(config.stream_idle_timeout_ms))
+        .build()?)
+}
+fn tool() -> Value {
+    let mut t: Value =
+        serde_json::from_str(include_str!("../assets/bash-tool.json")).expect("bundled schema");
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "the current user".into());
+    t["description"] = json!(t["description"].as_str().unwrap().replace("{user}", &user));
+    t
+}
+fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, stream: bool) -> (String, Value) {
+    let t = tool();
+    let (route, mut body) = match config.provider {
+        Provider::OpenaiResponses => {
+            let input: Vec<_> = items
+                .iter()
+                .filter(|it| it["type"] != "reasoning" || it["encrypted_content"].is_string())
+                .cloned()
+                .map(|mut it| {
+                    if let Some(m) = it.as_object_mut() {
+                        m.remove("id");
+                    }
+                    it
+                })
+                .collect();
+            let mut b = json!({"model":config.model,"instructions":prompt,"input":input,"tools":[t],
+                "store":false,"include":["reasoning.encrypted_content"],"stream":stream,"parallel_tool_calls":true,"prompt_cache_key":id});
+            if let Some(effort) = &config.reasoning_effort {
+                b["reasoning"] = json!({"effort":effort});
+            }
+            if let Some(tier) = &config.service_tier {
+                b["service_tier"] = json!(tier);
+            }
+            if let Some(n) = config.max_output_tokens.filter(|_| !stream) {
+                b["max_output_tokens"] = json!(n);
+            }
+            ("responses", b)
+        }
+        Provider::OpenaiChat => {
+            let mut msgs = vec![json!({"role":"system","content":prompt})];
+            msgs.extend_from_slice(items);
+            let mut f = t;
+            f.as_object_mut().unwrap().remove("type");
+            let mut b = json!({"model":config.model,"messages":msgs,"tools":[{"type":"function","function":f}],"stream":false});
+            if let Some(n) = config.max_output_tokens {
+                b["max_tokens"] = json!(n);
+            }
+            ("chat/completions", b)
+        }
+        Provider::Anthropic => {
+            let tool = json!({"name":"bash","description":t["description"],"input_schema":t["parameters"]});
+            let route = if config.api_base.trim_end_matches('/').ends_with("/v1") {
+                "messages"
+            } else {
+                "v1/messages"
+            };
+            (
+                route,
+                json!({"model":config.model,"max_tokens":config.max_output_tokens.unwrap_or(16384),
+                "system":prompt,"messages":items,"tools":[tool]}),
+            )
+        }
+    };
+    if config.provider == Provider::OpenaiChat
+        && let Some(extra) = config.request_extra.as_object()
+    {
+        for (k, v) in extra {
+            if !matches!(k.as_str(), "model" | "messages" | "tools" | "stream") {
+                body[k] = v.clone();
+            }
+        }
+    }
+    (
+        format!("{}/{route}", config.api_base.trim_end_matches('/')),
+        body,
+    )
+}
+fn authorize(req: RequestBuilder, provider: Provider, key: Option<&str>) -> RequestBuilder {
+    if provider == Provider::Anthropic {
+        let req = req.header("anthropic-version", "2023-06-01");
+        return if let Some(key) = key {
+            req.header("x-api-key", key)
+        } else {
+            req
+        };
+    }
+    if let Some(key) = key {
+        req.bearer_auth(key)
+    } else {
+        req
+    }
+}
+fn parts(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn call(id: &Value, name: &Value, args: &Value) -> Result<Call> {
+    let id = id
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("tool call missing ID")?
+        .to_owned();
+    let args = match args.as_str() {
+        Some(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        None => args.clone(),
+    };
+    Ok(Call {
+        id,
+        name: name.as_str().unwrap_or_default().to_owned(),
+        args,
+    })
+}
+fn plain(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    parts(v)
+        .iter()
+        .filter_map(|p| p["text"].as_str().or(p["refusal"].as_str()))
+        .collect()
+}
+fn parse(provider: Provider, v: Value) -> Result<Reply> {
+    let mut r = Reply {
+        items: Vec::new(),
+        calls: Vec::new(),
+        text: String::new(),
+        usage: v["usage"].clone(),
+    };
+    match provider {
+        Provider::OpenaiResponses => {
+            ensure!(
+                v["status"].is_null() || v["status"] == "completed",
+                "provider did not complete the response ({})",
+                v["status"]
+            );
+            for it in v["output"]
+                .as_array()
+                .context("expected Responses output array")?
+            {
+                match it["type"].as_str() {
+                    Some("message") => r.text.push_str(&plain(&it["content"])),
+                    Some("function_call") => {
+                        r.calls
+                            .push(call(&it["call_id"], &it["name"], &it["arguments"])?)
+                    }
+                    Some("reasoning") if !it["encrypted_content"].is_string() => continue,
+                    _ => {}
+                }
+                r.items.push(it.clone());
+            }
+        }
+        Provider::OpenaiChat => {
+            let choice = &v["choices"][0];
+            ensure!(
+                choice["finish_reason"] != "length" && choice["finish_reason"] != "content_filter",
+                "incomplete Chat Completions reply"
+            );
+            let msg = choice.get("message").context("missing assistant message")?;
+            r.text = plain(&msg["content"]);
+            for item in parts(&msg["tool_calls"]) {
+                let f = &item["function"];
+                r.calls
+                    .push(call(&item["id"], &f["name"], &f["arguments"])?);
+            }
+            r.items.push(msg.clone());
+        }
+        Provider::Anthropic => {
+            ensure!(
+                v["type"] == "message" && v["stop_reason"] != "max_tokens",
+                "incomplete Anthropic reply"
+            );
+            let blocks = v["content"]
+                .as_array()
+                .context("missing Anthropic content")?;
+            for b in blocks {
+                match b["type"].as_str() {
+                    Some("tool_use") => r.calls.push(call(&b["id"], &b["name"], &b["input"])?),
+                    Some("text") => r.text.push_str(b["text"].as_str().unwrap_or_default()),
+                    _ => {}
+                }
+            }
+            r.items.push(json!({"role":"assistant","content":blocks}));
+        }
+    }
+    Ok(r)
+}
+fn stream(response: Response, event: &mut impl FnMut(Value)) -> Result<Value> {
+    let mut data = String::new();
+    for line in BufReader::new(response)
+        .lines()
+        .chain(std::iter::once(Ok(String::new())))
+    {
+        let line = line?;
+        if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n')
+            }
+            data.push_str(value.trim_start());
+        } else if line.is_empty() && !data.is_empty() {
+            if data == "[DONE]" {
+                break;
+            }
+            let value: Value = serde_json::from_str(&data)?;
+            data.clear();
+            match value["type"].as_str() {
+                Some("response.completed") => return Ok(value["response"].clone()),
+                Some("response.output_text.delta") => {
+                    event(json!({"type":"text","delta":value["delta"]}))
+                }
+                Some("response.reasoning_summary_text.delta") => {
+                    event(json!({"type":"reasoning","delta":value["delta"]}))
+                }
+                Some("response.failed" | "response.incomplete" | "error") => {
+                    bail!("stream ended with {}", value["type"])
+                }
+                _ => {}
+            }
+        }
+    }
+    bail!("response stream closed before completion")
+}
+#[derive(Debug)]
+pub struct HttpFailure(pub u16);
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "provider returned HTTP {}", self.0)
+    }
+}
+impl std::error::Error for HttpFailure {}
+
+pub struct Endpoint<'a> {
+    pub http: &'a Client,
+    pub home: &'a Path,
+    pub config: &'a Config,
+    pub id: &'a str,
+}
+impl Endpoint<'_> {
+    pub fn request(
+        &self,
+        prompt: &str,
+        items: &[Value],
+        mut event: impl FnMut(Value),
+    ) -> Result<Reply> {
+        let c = self.config;
+        let (key, plan) = auth::credential(self.home, c)?;
+        let (url, body) = wire(
+            c,
+            prompt,
+            items,
+            self.id,
+            plan || c.provider == Provider::OpenaiResponses,
+        );
+        for attempt in 0..=c.request_max_retries {
+            let request = authorize(self.http.post(&url), c.provider, key.as_deref())
+                .header("session_id", self.id)
+                .json(&body);
+            let result = request.send();
+            let delay = Duration::from_secs(1u64 << attempt.min(4));
+            match result {
+                Ok(resp) if resp.status().is_success() => {
+                    let sse = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.starts_with("text/event-stream"));
+                    let v = if sse {
+                        stream(resp, &mut event)?
+                    } else {
+                        resp.json()?
+                    };
+                    let reply = parse(c.provider, v)?;
+                    if !sse && !reply.text.is_empty() {
+                        event(json!({"type":"text","delta":reply.text}))
+                    }
+                    return Ok(reply);
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !(status.is_server_error() || status.as_u16() == 429)
+                        || attempt == c.request_max_retries
+                    {
+                        let detail = resp
+                            .json::<Value>()
+                            .ok()
+                            .and_then(|v| {
+                                v["error"]["message"]
+                                    .as_str()
+                                    .map(|s| s.chars().take(500).collect::<String>())
+                            })
+                            .unwrap_or_default();
+                        let detail = if let Some(k) = &key {
+                            detail.replace(k, "[redacted]")
+                        } else {
+                            detail
+                        };
+                        return Err(anyhow::Error::new(HttpFailure(status.as_u16()))
+                            .context(format!("HTTP {status} {detail}")));
+                    }
+                    let wait = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|s| s.to_str().ok()?.parse::<u64>().ok())
+                        .unwrap_or(delay.as_secs())
+                        .min(120);
+                    event(
+                        json!({"type":"retry","reason":"HTTP error","status":status.as_u16(),"attempt":attempt+1,"wait_s":wait}),
+                    );
+                    thread::sleep(Duration::from_secs(wait));
+                }
+                Err(e) if attempt < c.request_max_retries && e.is_connect() => {
+                    event(
+                        json!({"type":"retry","reason":"connection failed","attempt":attempt+1,"wait_s":delay.as_secs()}),
+                    );
+                    thread::sleep(delay);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+}
+pub fn models(home: &Path, c: &Config) -> Result<Vec<String>> {
+    let (key, _) = auth::credential(home, c)?;
+    let mut base = c.api_base.trim_end_matches('/').to_owned();
+    if c.provider == Provider::Anthropic && !base.ends_with("/v1") {
+        base.push_str("/v1")
+    }
+    let v: Value = authorize(
+        client(c)?.get(format!("{base}/models")),
+        c.provider,
+        key.as_deref(),
+    )
+    .send()?
+    .error_for_status()?
+    .json()?;
+    let mut models: Vec<String> = v["data"]
+        .as_array()
+        .context("expected model list")?
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .collect();
+    models.sort();
+    Ok(models)
+}

@@ -1,0 +1,29 @@
+[package]
+name = "freehand-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A native Rust port of the Microsoft Freehand terminal coding agent"
+license = "MIT"
+repository = "https://github.com/adybag14-cyber/Freehand-rust"
+default-run = "freehand"
+
+[[bin]]
+name = "freehand"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+command-group = "5"
+ctrlc = "3"
+fs2 = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+webbrowser = "1"
