@@ -20,9 +20,13 @@ type Tree = BTreeMap<String, Version>;
 struct Version {
     hash: String,
     mode: u32,
+    #[serde(default)]
+    link: Option<bool>,
 }
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
+    #[serde(default)]
+    history_bytes: Option<u64>,
     before: Tree,
     after: Option<Tree>,
     transcript: Vec<Value>,
@@ -108,7 +112,7 @@ fn snapshot(s: &Session) -> Result<Tree> {
         });
     for entry in builder.build() {
         let e = entry?;
-        if !e.file_type().is_some_and(|t| t.is_file()) {
+        if !e.file_type().is_some_and(|t| t.is_file() || t.is_symlink()) {
             continue;
         }
         let p = e.path();
@@ -119,15 +123,28 @@ fn snapshot(s: &Session) -> Result<Tree> {
             continue;
         }
         let m = fs::symlink_metadata(p)?;
-        if !regular(&m) {
-            continue;
-        }
-        if m.len() > LIMIT {
-            ignored.insert(name.into());
-            continue;
-        }
-        let mut data = Vec::new();
-        fs::File::open(p)?.take(LIMIT + 1).read_to_end(&mut data)?;
+        let (data, link) = if m.file_type().is_symlink() {
+            let target = fs::read_link(p)?;
+            #[cfg(windows)]
+            let directory = {
+                use std::os::windows::fs::FileTypeExt;
+                m.file_type().is_symlink_dir()
+            };
+            #[cfg(not(windows))]
+            let directory = false;
+            (link_bytes(&target), Some(directory))
+        } else {
+            if !regular(&m) {
+                continue;
+            }
+            if m.len() > LIMIT {
+                ignored.insert(name.into());
+                continue;
+            }
+            let mut data = Vec::new();
+            fs::File::open(p)?.take(LIMIT + 1).read_to_end(&mut data)?;
+            (data, None)
+        };
         if data.len() as u64 > LIMIT {
             ignored.insert(name.into());
             continue;
@@ -142,6 +159,7 @@ fn snapshot(s: &Session) -> Result<Tree> {
             Version {
                 hash,
                 mode: mode(&m),
+                link,
             },
         );
     }
@@ -173,6 +191,7 @@ pub fn start(s: &Session) -> Result<Option<PathBuf>> {
     settings::save(
         &p,
         &Checkpoint {
+            history_bytes: Some(crate::history::length(&s.dir)),
             before: snapshot(s)?,
             after: None,
             transcript: s.items.clone(),
@@ -204,6 +223,9 @@ fn check_path(cwd: &Path, name: &str) -> Result<PathBuf> {
     for c in name.components() {
         p.push(c);
         if let Ok(m) = fs::symlink_metadata(&p) {
+            if p == cwd.join(name) && m.file_type().is_symlink() {
+                continue;
+            }
             ensure!(
                 !m.file_type().is_symlink(),
                 "refusing to follow a symlink: {}",
@@ -278,69 +300,139 @@ pub fn diff(s: &Session, arg: &str) -> Result<String> {
 pub fn undo(s: &mut Session) -> Result<usize> {
     let files = entries(s)?;
     let latest = files.last().context("no snapshot to undo")?;
-    let cp: Checkpoint = serde_json::from_value(settings::read(latest)?)?;
-    let after = cp
-        .after
-        .as_ref()
-        .context("interrupted turn has no after snapshot; inspect the files before undoing")?;
-    let now = snapshot(s)?;
-    let mut updates = vec![];
-    let mut conflicts = vec![];
-    for name in changed(&cp.before, after) {
-        let before = cp.before.get(&name);
-        let after = after.get(&name);
-        let current = now.get(&name);
-        if current == before {
-            continue;
-        }
-        let path = check_path(&s.cwd, &name)?;
-        if current.is_none() && path.try_exists()? {
-            conflicts.push(name);
-            continue;
-        }
-        let mut new = before.map(|b| bytes(s, Some(b))).transpose()?;
-        if current != after {
-            // Invert the turn as a three-way merge to keep unrelated edits made after it.
-            if let (Some(a), Some(c), Some(b)) = (after, current, before) {
-                let temp = tempfile::tempdir()?;
-                let paths = ["current", "after", "before"].map(|f| temp.path().join(f));
-                for (p, v) in paths.iter().zip([c, a, b]) {
-                    fs::write(p, bytes(s, Some(v))?)?
-                }
-                let out = Command::new("git")
-                    .args(["merge-file", "-p", "--"])
-                    .args(&paths)
-                    .output()?;
-                if out.status.success() {
-                    new = Some(out.stdout)
-                } else {
-                    conflicts.push(name);
+    rewind(s, latest, true, true)
+}
+pub fn choices(s: &Session) -> Result<Vec<(PathBuf, String)>> {
+    let mut rows = vec![];
+    for (i, p) in entries(s)?.into_iter().enumerate() {
+        let cp: Checkpoint = serde_json::from_value(settings::read(&p)?)?;
+        let next = if let Some(offset) = cp.history_bytes {
+            use std::io::{BufRead, BufReader, Seek, SeekFrom};
+            fs::File::open(s.dir.join("history.jsonl"))
+                .ok()
+                .and_then(|mut f| {
+                    f.seek(SeekFrom::Start(offset)).ok()?;
+                    let mut line = String::new();
+                    BufReader::new(f).read_line(&mut line).ok()?;
+                    let group: Vec<Value> = serde_json::from_str(&line).ok()?;
+                    let text = crate::history::text(group.first()?);
+                    Some(text.rsplit("</context>").next()?.trim().to_owned())
+                })
+        } else {
+            None
+        };
+        rows.push((p, next.unwrap_or_else(|| format!("Turn {}", i + 1))));
+    }
+    Ok(rows)
+}
+pub fn rewind(
+    s: &mut Session,
+    selected: &Path,
+    restore_files: bool,
+    restore_history: bool,
+) -> Result<usize> {
+    let files = entries(s)?;
+    let index = files
+        .iter()
+        .position(|p| p == selected)
+        .context("snapshot no longer exists")?;
+    let cp: Checkpoint = serde_json::from_value(settings::read(selected)?)?;
+    let now = if restore_files {
+        snapshot(s)?
+    } else {
+        Tree::new()
+    };
+    let excluded_path = s.dir.join("snapshot-excludes.json");
+    let excluded: BTreeSet<String> = if excluded_path.is_file() {
+        serde_json::from_value(settings::read(&excluded_path)?)?
+    } else {
+        BTreeSet::new()
+    };
+    let mut restored = now.clone();
+    let mut conflicts = BTreeSet::new();
+    if restore_files {
+        for checkpoint in files[index..].iter().rev() {
+            let turn: Checkpoint = serde_json::from_value(settings::read(checkpoint)?)?;
+            let after = turn
+                .after
+                .as_ref()
+                .context("interrupted turn has no after snapshot")?;
+            for name in changed(&turn.before, after) {
+                if excluded.contains(&name) {
                     continue;
                 }
-            } else {
-                conflicts.push(name);
-                continue;
+                let before = turn.before.get(&name);
+                let after = after.get(&name);
+                let current = restored.get(&name);
+                if current == before {
+                    continue;
+                }
+                let mut desired = before.cloned();
+                if current != after {
+                    if let (Some(a), Some(c), Some(b)) = (after, current, before)
+                        && a.link.is_none()
+                        && b.link.is_none()
+                        && c.link.is_none()
+                    {
+                        let temp = tempfile::tempdir()?;
+                        let paths = ["current", "after", "before"].map(|f| temp.path().join(f));
+                        for (p, v) in paths.iter().zip([c, a, b]) {
+                            fs::write(p, bytes(s, Some(v))?)?
+                        }
+                        let out = Command::new("git")
+                            .args(["merge-file", "-p", "--"])
+                            .args(&paths)
+                            .output()?;
+                        if out.status.success() {
+                            let hash = format!("{:x}", Sha256::digest(&out.stdout));
+                            settings::write(&store(s)?.join("blobs").join(&hash), &out.stdout)?;
+                            desired = Some(Version {
+                                hash,
+                                link: None,
+                                mode: if a.mode == b.mode { c.mode } else { b.mode },
+                            });
+                        } else {
+                            conflicts.insert(name);
+                            continue;
+                        }
+                    } else {
+                        conflicts.insert(name);
+                        continue;
+                    }
+                }
+                if let Some(version) = desired {
+                    restored.insert(name, version);
+                } else {
+                    restored.remove(&name);
+                }
             }
         }
-        updates.push((path, new, before.map(|v| v.mode), current.cloned()));
     }
+    let mut updates = Vec::new();
+    for name in changed(&now, &restored) {
+        let path = check_path(&s.cwd, &name)?;
+        if !now.contains_key(&name) && path.try_exists()? {
+            conflicts.insert(name);
+            continue;
+        }
+        let orig = now.get(&name).cloned();
+        let dest = restored.get(&name);
+        if let Some(v) = dest {
+            bytes(s, Some(v))?;
+        }
+        updates.push((path, dest.cloned(), orig));
+    }
+    let conflicts = conflicts.into_iter().collect::<Vec<_>>();
     ensure!(
         conflicts.is_empty(),
         "undo conflict: {}",
         conflicts.join(", ")
     );
     let mut applied = Vec::new();
-    for (path, data, mode, original) in &updates {
-        let result = (|| -> Result<()> {
-            if let Some(data) = data {
-                settings::write(path, data)?;
-                set_mode(path, mode.unwrap())?
-            } else {
-                fs::remove_file(path)?
-            }
-            Ok(())
-        })();
+    for (path, dest, original) in &updates {
+        let result = restore(s, path, dest.as_ref());
         if let Err(e) = result {
+            restore(s, path, original.as_ref())?;
             for (p, old) in applied.into_iter().rev() {
                 restore(s, p, old)?;
             }
@@ -348,18 +440,91 @@ pub fn undo(s: &mut Session) -> Result<usize> {
         }
         applied.push((path.as_path(), original.as_ref()));
     }
-    s.items = cp.transcript;
-    s.accept()?;
-    s.persist()?;
-    fs::remove_file(latest)?;
+    if restore_history {
+        if let Some(len) = cp.history_bytes {
+            crate::history::truncate(&s.dir, len)?;
+        }
+        s.items = cp.transcript;
+        s.accept()?;
+        s.persist()?;
+        for file in &files[index..] {
+            fs::remove_file(file)?
+        }
+    }
     Ok(updates.len())
 }
 fn restore(s: &Session, p: &Path, old: Option<&Version>) -> Result<()> {
+    // Remove the link object without following it, including a dangling directory link.
+    if let Ok(m) = fs::symlink_metadata(p)
+        && m.file_type().is_symlink()
+    {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if m.file_type().is_symlink_dir() {
+                fs::remove_dir(p)?
+            } else {
+                fs::remove_file(p)?
+            }
+        }
+        #[cfg(not(windows))]
+        fs::remove_file(p)?;
+    }
     if let Some(v) = old {
-        settings::write(p, &bytes(s, Some(v))?)?;
-        set_mode(p, v.mode)?
+        let data = bytes(s, Some(v))?;
+        if let Some(directory) = v.link {
+            if p.try_exists()? {
+                ensure!(
+                    fs::symlink_metadata(p)?.is_file(),
+                    "cannot replace directory"
+                );
+                fs::remove_file(p)?
+            }
+            fs::create_dir_all(p.parent().context("missing link parent")?)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let _ = directory;
+                std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&data), p)?;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStringExt;
+                ensure!(data.len() % 2 == 0, "invalid stored link name");
+                let units = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .collect::<Vec<_>>();
+                let target = std::ffi::OsString::from_wide(&units);
+                if directory {
+                    std::os::windows::fs::symlink_dir(target, p)?
+                } else {
+                    std::os::windows::fs::symlink_file(target, p)?
+                }
+            }
+        } else {
+            settings::write(p, &data)?;
+            set_mode(p, v.mode)?
+        }
     } else if p.try_exists()? {
         fs::remove_file(p)?
     }
     Ok(())
+}
+fn link_bytes(p: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        p.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
 }

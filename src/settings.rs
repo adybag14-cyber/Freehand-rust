@@ -49,6 +49,8 @@ pub struct Config {
     pub api_base: String,
     pub api_key_env: String,
     pub auth: String,
+    pub gateway: Value,
+    pub accounts: Value,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
     pub request_extra: Value,
@@ -60,10 +62,14 @@ pub struct Config {
     pub pricing_per_token: Value,
     pub shell_environment_policy: Value,
     pub stream: bool,
+    pub mid_turn_steering: Value,
     pub compaction: Value,
     pub context_window: Option<u64>,
     pub progress_updates: Option<bool>,
     pub request_max_retries: u32,
+    pub stream_max_retries: u32,
+    pub unbounded_connection_retries: bool,
+    pub retry_budget_s: Option<f64>,
     pub stream_idle_timeout_ms: u64,
 }
 impl Default for Config {
@@ -74,6 +80,8 @@ impl Default for Config {
             api_base: String::new(),
             api_key_env: String::new(),
             auth: "auto".into(),
+            gateway: Value::Null,
+            accounts: Value::Null,
             reasoning_effort: Some("high".into()),
             service_tier: None,
             request_extra: Value::Null,
@@ -85,15 +93,27 @@ impl Default for Config {
             pricing_per_token: Value::Null,
             shell_environment_policy: Value::Null,
             stream: true,
+            mid_turn_steering: json!("auto"),
             compaction: Value::Null,
             context_window: None,
             progress_updates: None,
             request_max_retries: 4,
+            stream_max_retries: 5,
+            unbounded_connection_retries: true,
+            retry_budget_s: None,
             stream_idle_timeout_ms: 300000,
         }
     }
 }
 impl Config {
+    pub fn from_value(mut v: Value) -> Result<Self> {
+        let defaults = serde_json::to_value(Self::default())?;
+        let obj = v
+            .as_object_mut()
+            .context("configuration must be a JSON object")?;
+        obj.retain(|key, value| !value.is_null() || defaults[key].is_null());
+        Ok(serde_json::from_value(v)?)
+    }
     pub fn resolve(&mut self) -> Result<()> {
         if self.api_base.is_empty() {
             self.api_base = self.provider.api_base().into();

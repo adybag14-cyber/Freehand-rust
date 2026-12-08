@@ -145,9 +145,17 @@ pub fn initial(home: &Path, cwd: &Path, project: bool) -> Result<String> {
         s.push_str(&format!("<skills>\n{}\n</skills>\n", list.join("\n")));
     }
     let cfg = settings::optional(&home.join("config.json"))?;
-    if let Some(servers) = cfg["mcp_servers"].as_object().filter(|m| !m.is_empty()) {
-        let names = servers.keys().cloned().collect::<Vec<_>>().join(", ");
-        s.push_str(&format!("<mcp_servers>Available servers: {names}. Use freehand mcp tools NAME to list tools, then freehand mcp call NAME TOOL 'JSON arguments'.</mcp_servers>\n"));
+    let mut names = crate::mcp::scoped::names();
+    if let Some(servers) = cfg["mcp_servers"].as_object() {
+        names.extend(servers.keys().cloned());
+    }
+    if !names.is_empty() {
+        names.sort();
+        names.dedup();
+        let names = names.join(", ");
+        let cmd = crate::shell::display_path(&std::env::current_exe()?);
+        let cmd = shell_words::quote(&cmd);
+        s.push_str(&format!("<mcp_servers>Available servers: {names}. Use {cmd} mcp tools NAME to list tools, then {cmd} mcp call NAME TOOL 'JSON arguments'.</mcp_servers>\n"));
     }
     s.push_str("</context>\n\n");
     Ok(s)

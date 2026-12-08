@@ -7,15 +7,20 @@ mod content;
 mod context;
 mod copilot;
 mod effort;
+mod history;
 mod hooks;
+mod live;
 mod maintenance;
 mod mcp;
 mod provider;
+mod recovery;
+mod routing;
 mod services;
 mod session;
 mod settings;
 mod shell;
 mod snapshots;
+mod socket;
 mod streams;
 mod terminal;
 mod trace;
@@ -66,7 +71,7 @@ struct Args {
     api_key_env: Option<String>,
     #[arg(long,global=true,value_parser=["auto","api_key","chatgpt","none"])]
     auth: Option<String>,
-    #[arg(long,value_parser=["none","low","medium","high","xhigh","max"])]
+    #[arg(long,global=true,value_parser=["none","low","medium","high","xhigh","max"])]
     effort: Option<String>,
     /// Permit this exact Bash command for this invocation (repeatable).
     #[arg(long, value_name = "COMMAND")]
@@ -104,6 +109,8 @@ enum Action {
     Acp,
     #[command(name = "__copilot", hide = true)]
     CopilotWorker,
+    #[command(name = "__provider", hide = true)]
+    ProviderWorker,
     /// Inspect or verify recorded model requests.
     Trace {
         id: Option<String>,
@@ -170,7 +177,7 @@ enum SessionCommand {
 }
 fn config(home: &Path, args: &Args, need_model: bool) -> Result<Config> {
     let raw = settings::optional(&home.join("config.json"))?;
-    let mut c: Config = serde_json::from_value(raw).context("invalid Freehand configuration")?;
+    let mut c: Config = Config::from_value(raw).context("invalid Freehand configuration")?;
     if let Some(p) = args.provider.filter(|p| *p != c.provider) {
         c.provider = p;
         c.model.clear();
@@ -197,6 +204,11 @@ fn config(home: &Path, args: &Args, need_model: bool) -> Result<Config> {
     }
     if !need_model && c.model.is_empty() && c.provider == Provider::OpenaiChat {
         c.model = "(model discovery)".into()
+    }
+    if args.provider.is_none() && args.api_base.is_none() {
+        c.gateway()?
+    } else {
+        c.gateway = Value::Null;
     }
     c.resolve()?;
     let catalog = settings::optional(&home.join("models.json"))?;
@@ -229,21 +241,46 @@ fn status(home: &Path) -> Result<()> {
     let data = settings::optional(&home.join("auth.json"))?;
     println!(
         "ChatGPT sign-in: {}",
-        if data["active"].as_str().is_some() {
+        if data["active"]
+            .as_str()
+            .is_some_and(|id| data["accounts"][id]["refresh_token"].is_string())
+        {
             "present"
         } else {
             "absent"
         }
     );
-    for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
-        let present = std::env::var_os(key).is_some() || data["api_keys"][key].as_str().is_some();
-        println!("{key}: {}", if present { "present" } else { "absent" });
+    let known: std::collections::BTreeSet<String> = services::SERVICES
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|v| v["api_key_env"].as_str().map(str::to_owned))
+        .chain(
+            data["api_keys"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.keys().cloned()),
+        )
+        .collect();
+    for key in known {
+        let present = std::env::var_os(&key).is_some() || data["api_keys"][&key].is_string();
+        if present || matches!(key.as_str(), "OPENAI_API_KEY" | "ANTHROPIC_API_KEY") {
+            println!("{key}: {}", if present { "present" } else { "absent" });
+        }
+    }
+    if let Ok(v) = settings::optional(&home.join("copilot-status.json"))
+        && let Some(auth) = v["authenticated"].as_bool()
+    {
+        println!(
+            "Copilot cached sign-in: {}",
+            if auth { "present" } else { "absent" }
+        );
     }
     Ok(())
 }
 fn export(home: &Path, id: &str, html: bool) -> Result<String> {
     let e = session::find(home, id)?;
-    let rows = session::items(settings::read(&e.dir.join("transcript.json"))?)?;
+    let rows = history::read(&e.dir)?;
     let mut out = format!("# Freehand session {}\n", e.id);
     for item in rows {
         let role = item["role"]
@@ -273,6 +310,7 @@ fn export(home: &Path, id: &str, html: bool) -> Result<String> {
 }
 fn dispatch(action: &Action, home: &Path, cwd: &Path, args: &Args) -> Result<()> {
     match action {
+        Action::ProviderWorker => provider::worker::serve(home)?,
         Action::CopilotWorker => copilot::worker(home)?,
         Action::Acp => acp::serve(home, args)?,
         Action::Login(login) => login.run(home)?,
@@ -356,6 +394,7 @@ fn dispatch(action: &Action, home: &Path, cwd: &Path, args: &Args) -> Result<()>
             let cmd = "echo freehand-check && cat check_token.txt";
             let allow = vec![cmd.to_owned()];
             let runner = agent::Run {
+                live: None,
                 home,
                 allowed: &allow,
                 interactive: false,
@@ -531,6 +570,7 @@ fn run(args: &Args) -> Result<u8> {
         }
         if args.fork {
             let mut copy = session::Session::new(&home, &s.cwd, s.config.clone(), s.trusted)?;
+            history::fork(&s.dir, &copy.dir)?;
             copy.items = s.items;
             copy.meter = s.meter;
             copy.persist()?;
@@ -563,6 +603,7 @@ fn run(args: &Args) -> Result<u8> {
         session::Session::new(&home, &cwd, c, context::trusted(&home, &cwd)?)?
     };
     let runner = agent::Run {
+        live: None,
         home: &home,
         allowed: &args.allow_command,
         interactive,
@@ -576,15 +617,19 @@ fn run(args: &Args) -> Result<u8> {
     if interactive && !args.message.is_empty() {
         task = Some(args.message.join(" "));
     }
+    let mut queued = std::collections::VecDeque::new();
     let mut editor = interactive
         .then(|| terminal::line_editor(&home, &session))
         .transpose()?;
     loop {
-        let text = if let Some(s) = task.take() {
+        let text = if let Some(s) = task.take().or_else(|| queued.pop_front()) {
             s
         } else {
-            let Some(text) =
-                terminal::input(editor.as_mut().context("missing terminal")?, &session)?
+            let Some(text) = terminal::input(
+                editor.as_mut().context("missing terminal")?,
+                &session,
+                &home,
+            )?
             else {
                 break;
             };
@@ -594,9 +639,78 @@ fn run(args: &Args) -> Result<u8> {
         if text.is_empty() {
             continue;
         }
+        if interactive && let Some(command) = text.strip_prefix('!') {
+            let (share, cmd) = match command.strip_prefix('!') {
+                Some(c) => (false, c),
+                None => (true, command),
+            };
+            if !cmd.trim().is_empty() {
+                let result = shell::run(
+                    cmd.trim(),
+                    &session.cwd,
+                    &session.dir,
+                    session.config.bash_timeout_s,
+                    session.config.tool_output_max_chars,
+                    &session.config.shell_environment_policy,
+                )?;
+                println!("{result}");
+                if share {
+                    let user = session
+                        .config
+                        .provider
+                        .message(&format!("I ran: {cmd}\n{result}"), false);
+                    history::append(&session.dir, std::slice::from_ref(&user))?;
+                    session.items.push(user);
+                    session.persist()?;
+                }
+            }
+            continue;
+        }
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         let skill;
         let text = match cmd {
+            "/find" if interactive => {
+                let mut words = arg.to_owned();
+                if words.is_empty() {
+                    eprint!("Search: ");
+                    io::stderr().flush()?;
+                    io::stdin().read_line(&mut words)?;
+                }
+                let q = words.trim().to_lowercase();
+                if !q.is_empty() {
+                    let rows: Vec<_> = history::read(&session.dir)?
+                        .iter()
+                        .map(history::text)
+                        .filter(|t| t.to_lowercase().contains(&q))
+                        .collect();
+                    if let Some(v) = terminal::menu::value("Conversation search", &rows)? {
+                        println!("{v}")
+                    }
+                }
+                continue;
+            }
+            "/outputs" if interactive => {
+                let rows: Vec<_> = history::read(&session.dir)?
+                    .into_iter()
+                    .filter(|i| {
+                        i["role"] == "tool"
+                            || i["type"] == "function_call_output"
+                            || i["content"][0]["type"] == "tool_result"
+                    })
+                    .map(|i| {
+                        i["output"]
+                            .as_str()
+                            .or(i["content"].as_str())
+                            .or(i["content"][0]["content"].as_str())
+                            .unwrap_or("")
+                            .to_owned()
+                    })
+                    .collect();
+                if let Some(v) = terminal::menu::value("Command output", &rows)? {
+                    println!("{v}")
+                }
+                continue;
+            }
             "/resume" if interactive => {
                 let selected = if arg.is_empty() {
                     terminal::pick(&home, &session.cwd, false)?
@@ -616,6 +730,7 @@ fn run(args: &Args) -> Result<u8> {
                     session.config.clone(),
                     session.trusted,
                 )?;
+                history::fork(&session.dir, &copy.dir)?;
                 copy.items = session.items.clone();
                 copy.meter = session.meter.clone();
                 copy.persist()?;
@@ -632,13 +747,25 @@ fn run(args: &Args) -> Result<u8> {
                 let p = session.dir.join("session.json");
                 let mut meta = settings::read(&p)?;
                 meta["title"] = json!(arg);
+                meta["auto_title"] = false.into();
                 settings::save(&p, &meta)?;
                 continue;
             }
             "/effort" if interactive => {
+                let choice = if arg.is_empty() {
+                    terminal::menu::value(
+                        "Reasoning effort",
+                        &["none", "low", "medium", "high", "xhigh", "max"].map(str::to_owned),
+                    )?
+                } else {
+                    Some(arg.into())
+                };
+                let Some(arg) = choice.as_deref() else {
+                    continue;
+                };
                 if matches!(arg, "none" | "low" | "medium" | "high" | "xhigh" | "max") {
                     session.config.reasoning_effort = Some(arg.into());
-                    settings::save(&session.dir.join("config.json"), &session.config)?;
+                    session.save_config()?;
                 }
                 println!(
                     "{}",
@@ -657,6 +784,26 @@ fn run(args: &Args) -> Result<u8> {
                 continue;
             }
             "/vim" | "/mouse" | "/theme" | "/thinking" if interactive => {
+                let options = if cmd == "/theme" {
+                    Some(vec!["auto", "dark", "light"])
+                } else if cmd == "/thinking" {
+                    Some(vec!["titles", "full", "off"])
+                } else {
+                    None
+                };
+                let choice = if arg.is_empty()
+                    && let Some(opts) = options
+                {
+                    terminal::menu::value(
+                        cmd,
+                        &opts.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                    )?
+                } else {
+                    Some(arg.into())
+                };
+                let Some(arg) = choice.as_deref() else {
+                    continue;
+                };
                 if let Err(e) = terminal::display_setting(&home, cmd, arg) {
                     eprintln!("{e:#}")
                 }
@@ -678,6 +825,32 @@ fn run(args: &Args) -> Result<u8> {
                         }
                     }
                     Err(e) => eprintln!("{e}"),
+                }
+                continue;
+            }
+            "/rewind" if interactive => {
+                let choices = snapshots::choices(&session)?;
+                let labels = choices
+                    .iter()
+                    .map(|(_, label)| label.clone())
+                    .collect::<Vec<_>>();
+                if let terminal::menu::Select::Choose(i) =
+                    terminal::menu::select("Rewind to before a message", &labels, false)?
+                {
+                    let modes = [
+                        "Restore files and conversation",
+                        "Restore conversation",
+                        "Restore files",
+                    ]
+                    .map(str::to_owned);
+                    if let terminal::menu::Select::Choose(m) =
+                        terminal::menu::select("Restore", &modes, false)?
+                    {
+                        match snapshots::rewind(&mut session, &choices[i].0, m != 1, m != 2) {
+                            Ok(n) => println!("Rewound, {n} files restored."),
+                            Err(e) => eprintln!("{e:#}"),
+                        }
+                    }
                 }
                 continue;
             }
@@ -711,9 +884,17 @@ fn run(args: &Args) -> Result<u8> {
                 continue;
             }
             "/model" if interactive => {
-                if !arg.is_empty() {
-                    session.config.model = arg.into();
-                    settings::save(&session.dir.join("config.json"), &session.config)?
+                let choice = if arg.is_empty() {
+                    let mut models = provider::models(&home, &session.config).unwrap_or_default();
+                    if models.is_empty() {
+                        models.push(session.config.model.clone());
+                    }
+                    terminal::menu::value("Select a model", &models)?
+                } else {
+                    Some(arg.into())
+                };
+                if let Some(model) = choice {
+                    routing::switch(&mut session, &model)?;
                 }
                 println!("{}", session.config.model);
                 continue;
@@ -762,8 +943,30 @@ fn run(args: &Args) -> Result<u8> {
             }
             _ => text,
         };
+        if interactive {
+            content = terminal::paste::attachments(&session, text)?;
+        }
+        let began = std::time::Instant::now();
         let snapshot = snapshots::start(&session)?;
-        let result = runner.turn(&mut session, text, &content);
+        let console = interactive
+            .then(|| live::Console::start(&home))
+            .transpose()?;
+        let running = agent::Run {
+            live: console.as_ref().map(|c| c.input.as_ref()),
+            ..runner
+        };
+        let result = running.turn(&mut session, text, &content);
+        let streamed = console
+            .as_ref()
+            .is_some_and(|c| c.input.streamed.load(Ordering::Acquire));
+        if let Some(c) = &console {
+            queued.extend(c.input.drain());
+        }
+        drop(console);
+        if interactive && streamed {
+            eprintln!();
+        }
+
         hooks::event(
             &home,
             &session,
@@ -775,10 +978,15 @@ fn run(args: &Args) -> Result<u8> {
         }
         match result {
             Ok(answer) => {
+                if interactive {
+                    terminal::title::finish(&home, &session, text, &answer, began.elapsed())?;
+                }
                 if args.json {
                     runner.event(json!({"type":"result","status":"done","summary":answer,"session":session.id,"model":session.config.model,"usage":session.meter}));
                 } else {
-                    println!("{answer}");
+                    if !streamed {
+                        println!("{answer}");
+                    }
                 }
             }
             Err(e) => {

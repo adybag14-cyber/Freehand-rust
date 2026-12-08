@@ -1,4 +1,45 @@
 use super::*;
+
+#[test]
+fn rewind_preserves_edits_between_turns_and_restores_a_link_object() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    fs::create_dir(&cwd).unwrap();
+    let mut s = Session::new(&root.path().join("state"), &cwd, Config::default(), false).unwrap();
+    fs::write(cwd.join("first"), "A").unwrap();
+    let outside = root.path().join("outside");
+    fs::write(&outside, "initial").unwrap();
+    let link = cwd.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&outside, &link) {
+        if e.raw_os_error() == Some(1314) {
+            eprintln!("symlink privilege unavailable");
+            return;
+        }
+        panic!("{e}")
+    }
+    let a = start(&s).unwrap().unwrap();
+    fs::write(cwd.join("first"), "B").unwrap();
+    fs::remove_file(&link).unwrap();
+    finish(&s, &a).unwrap();
+    fs::write(cwd.join("person"), "independent edit").unwrap();
+    fs::write(&outside, "later edit").unwrap();
+    let b = start(&s).unwrap().unwrap();
+    fs::write(cwd.join("second"), "agent").unwrap();
+    finish(&s, &b).unwrap();
+    rewind(&mut s, &a, true, true).unwrap();
+    assert_eq!(fs::read_to_string(cwd.join("first")).unwrap(), "A");
+    assert!(!cwd.join("second").exists());
+    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(outside).unwrap(), "later edit");
+    assert_eq!(
+        fs::read_to_string(cwd.join("person")).unwrap(),
+        "independent edit"
+    );
+}
+
 use crate::settings::Config;
 
 #[test]

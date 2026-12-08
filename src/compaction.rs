@@ -143,7 +143,7 @@ pub fn compact(
         prefix
     );
     let msg = s.config.provider.message(&query, false);
-    let reply = match endpoint.with_tools(note("summary"), &[msg], false, |_| {}) {
+    let reply = match endpoint.with_tools(note("summary"), &[msg], false, &mut |_| {}) {
         Ok(r) => r,
         Err(_) => {
             event(json!({"type":"compaction_failed","reason":"summary request failed"}));

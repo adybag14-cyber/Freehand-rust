@@ -5,13 +5,17 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::{Client, RequestBuilder};
 use serde_json::{Value, json};
-use std::{io::BufReader, path::Path, thread, time::Duration};
+use std::{io::BufReader, path::Path, time::Duration};
 
+mod retry;
+pub mod worker;
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Call {
     pub id: String,
     pub name: String,
     pub args: Value,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Reply {
     pub incomplete: bool,
     pub items: Vec<Value>,
@@ -20,6 +24,15 @@ pub struct Reply {
     pub usage: Value,
 }
 impl Provider {
+    pub fn assistant(self, text: &str) -> Value {
+        match self {
+            Self::OpenaiResponses => {
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]})
+            }
+            Self::Anthropic => json!({"role":"assistant","content":[{"type":"text","text":text}]}),
+            _ => json!({"role":"assistant","content":text}),
+        }
+    }
     pub fn message(self, text: &str, note: bool) -> Value {
         match self {
             Self::OpenaiResponses => {
@@ -126,6 +139,7 @@ fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, plan: bool) ->
             )
         }
     };
+    body["model"] = json!(config.deployment());
     if config.provider == Provider::OpenaiChat {
         body.as_object_mut()
             .unwrap()
@@ -246,7 +260,9 @@ fn parse(provider: Provider, v: Value) -> Result<Reply> {
                 .context("expected Responses output array")?
             {
                 match it["type"].as_str() {
-                    Some("message") => r.text.push_str(&plain(&it["content"])),
+                    Some("message") if it["role"] != "user" => {
+                        r.text.push_str(&plain(&it["content"]))
+                    }
                     Some("function_call") => {
                         r.calls
                             .push(call(&it["call_id"], &it["name"], &it["arguments"])?)
@@ -302,6 +318,7 @@ impl std::fmt::Display for HttpFailure {
 impl std::error::Error for HttpFailure {}
 
 pub struct Endpoint<'a> {
+    pub live: Option<&'a crate::live::Input>,
     pub http: &'a Client,
     pub home: &'a Path,
     pub config: &'a Config,
@@ -321,24 +338,70 @@ impl Endpoint<'_> {
         prompt: &str,
         items: &[Value],
         tools: bool,
-        mut event: impl FnMut(Value),
+        mut event: &mut dyn FnMut(Value),
     ) -> Result<Reply> {
         let c = self.config;
+        if self.live.is_some()
+            && !(tools && c.provider == Provider::OpenaiResponses && crate::socket::enabled(c))
+        {
+            return worker::invoke(self, prompt, items, tools, event);
+        }
         if c.provider == Provider::Copilot {
             let request = json!({"op":"call","prompt":prompt,"model":c.model,"items":items,"effort":c.reasoning_effort,"tools":if tools{vec![tool()]}else{vec![]}});
             let reply = crate::copilot::invoke(self.home, request, &mut event)?;
             return parse(Provider::Copilot, reply);
         }
-        let (key, plan) = auth::credential(self.home, c)?;
-        let (url, mut body) = wire(c, prompt, items, self.id, plan);
+        let (mut key, plan) = auth::credential(self.home, c)?;
+        let affinity = if uuid::Uuid::parse_str(self.id).is_ok() {
+            self.id.to_owned()
+        } else {
+            use sha2::{Digest, Sha256};
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&Sha256::digest(self.id.as_bytes())[..16]);
+            uuid::Uuid::from_bytes(bytes).to_string()
+        };
+        let (url, mut body) = wire(c, prompt, items, &affinity, plan);
         if !tools {
             body.as_object_mut().unwrap().remove("tools");
             body.as_object_mut().unwrap().remove("parallel_tool_calls");
         }
-        for attempt in 0..=c.request_max_retries {
+        if let Some(input) = self.live {
+            if tools && c.provider == Provider::OpenaiResponses && crate::socket::enabled(c) {
+                let record = crate::trace::Attempt::begin(self.home, self.id, &body)?;
+                match crate::socket::request(
+                    &url,
+                    key.as_deref(),
+                    &affinity,
+                    &body,
+                    input,
+                    c.stream_idle_timeout_ms,
+                    &mut event,
+                ) {
+                    Ok(value) => {
+                        if let Some(t) = record {
+                            t.finish(json!({"status":"websocket","response":value}))?;
+                        }
+                        return parse(c.provider, value);
+                    }
+                    Err(e) if e.downcast_ref::<crate::socket::Upgrade>().is_some() => {
+                        if let Some(t) = record {
+                            t.finish(json!({"status":"upgrade unavailable"}))?;
+                        }
+                        event(
+                            json!({"type":"transport_fallback","reason":"WebSocket upgrade unavailable"}),
+                        );
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return worker::invoke(self, prompt, items, tools, event);
+        }
+        let mut retries = retry::Retries::new(c);
+        let mut refreshed = false;
+        loop {
             let record = crate::trace::Attempt::begin(self.home, self.id, &body)?;
             let request = authorize(self.http.post(&url), c, key.as_deref())
-                .header("session_id", self.id)
+                .header("session_id", &affinity)
                 .json(&body);
             let result = request.send();
             if let Some(t) = &record {
@@ -350,7 +413,7 @@ impl Endpoint<'_> {
                     _ => {}
                 }
             }
-            let delay = Duration::from_secs(1u64 << attempt.min(4));
+
             match result {
                 Ok(resp) if resp.status().is_success() => {
                     let sse = resp
@@ -358,10 +421,27 @@ impl Endpoint<'_> {
                         .get("content-type")
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|v| v.starts_with("text/event-stream"));
-                    let v = if sse {
-                        crate::streams::read(BufReader::new(resp), c.provider, &mut event)?
+                    let decoded = if sse {
+                        crate::streams::read(BufReader::new(resp), c.provider, &mut event)
                     } else {
-                        resp.json()?
+                        resp.json().map_err(anyhow::Error::from)
+                    };
+                    let v = match decoded {
+                        Ok(v) => v,
+                        Err(e)
+                            if !e.to_string().contains("provider error")
+                                && !e.to_string().contains("provider stream failed") =>
+                        {
+                            if let Some(t) = record {
+                                t.finish(json!({"status":"interrupted stream"}))?
+                            }
+                            if let Some((n, t)) = retries.stream(None) {
+                                retries.wait(n, t, "response interrupted", None, event)?;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
                     };
                     if let Some(t) = &record {
                         t.finish(json!({"status":"received","response":v}))?;
@@ -374,47 +454,57 @@ impl Endpoint<'_> {
                 }
                 Ok(resp) => {
                     let status = resp.status();
-                    if !(status.is_server_error() || status.as_u16() == 429)
-                        || attempt == c.request_max_retries
-                    {
-                        let detail = resp
-                            .json::<Value>()
-                            .ok()
-                            .and_then(|v| {
-                                v["error"]["message"]
-                                    .as_str()
-                                    .map(|s| s.chars().take(500).collect::<String>())
-                            })
-                            .unwrap_or_default();
-                        let detail = if let Some(k) = &key {
-                            detail.replace(k, "[redacted]")
-                        } else {
-                            detail
-                        };
-                        return Err(anyhow::Error::new(HttpFailure(status.as_u16()))
-                            .context(format!("HTTP {status} {detail}")));
+                    let advice = retry::retry_after(resp.headers());
+                    let details = resp.json::<Value>().unwrap_or(Value::Null);
+                    let code = details["error"]["code"]
+                        .as_str()
+                        .or(details["error"]["type"].as_str())
+                        .unwrap_or("");
+                    if status.as_u16() == 401 && plan && !refreshed {
+                        key = auth::credential_after(self.home, c, key.as_deref())?.0;
+                        refreshed = true;
+                        continue;
                     }
-                    let wait = resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|s| s.to_str().ok()?.parse::<u64>().ok())
-                        .unwrap_or(delay.as_secs())
-                        .min(120);
-                    event(
-                        json!({"type":"retry","reason":"HTTP error","status":status.as_u16(),"attempt":attempt+1,"wait_s":wait}),
-                    );
-                    thread::sleep(Duration::from_secs(wait));
+                    if status.is_server_error()
+                        && let Some((n, t)) = retries.request(false, advice)
+                    {
+                        retries.wait(n, t, "HTTP error", Some(status.as_u16()), event)?;
+                        continue;
+                    }
+                    if status.as_u16() == 429
+                        && ![
+                            "insufficient_quota",
+                            "usage_limit_reached",
+                            "billing_hard_limit_reached",
+                        ]
+                        .contains(&code)
+                        && let Some((n, t)) = retries.stream(advice)
+                    {
+                        retries.wait(n, t, "rate limited", Some(429), event)?;
+                        continue;
+                    }
+                    let mut detail = details["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(500)
+                        .collect::<String>();
+                    if let Some(k) = &key {
+                        detail = detail.replace(k, "[redacted]");
+                    }
+                    return Err(anyhow::Error::new(HttpFailure(status.as_u16()))
+                        .context(format!("HTTP {status} {code} {detail}")));
                 }
-                Err(e) if attempt < c.request_max_retries && e.is_connect() => {
-                    event(
-                        json!({"type":"retry","reason":"connection failed","attempt":attempt+1,"wait_s":delay.as_secs()}),
-                    );
-                    thread::sleep(delay);
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    if let Some((n, t)) = retries.request(e.is_connect(), None) {
+                        retries.wait(n, t, "connection failed", None, event)?;
+                        continue;
+                    }
+                    return Err(e.into());
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        unreachable!()
     }
 }
 pub fn models(home: &Path, c: &Config) -> Result<Vec<String>> {

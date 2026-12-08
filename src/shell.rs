@@ -58,24 +58,47 @@ fn excerpt(path: &Path, limit: usize) -> Result<String> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    let budget = u64::try_from(limit).unwrap_or(u64::MAX).max(1);
-    if size <= budget {
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
-        return Ok(String::from_utf8_lossy(&buf).into_owned());
-    }
-    let head = budget / 2;
-    let tail = budget - head;
-    let mut start = Vec::new();
-    (&mut file).take(head).read_to_end(&mut start)?;
-    file.seek(SeekFrom::Start(size - tail))?;
-    let mut end = Vec::new();
-    file.read_to_end(&mut end)?;
+    let limit64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    let head = limit / 2;
+    let tail = limit - head;
+    let (start, end) = if limit == 0 || size <= limit64.saturating_mul(4) {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        if limit == 0 || text.chars().count() <= limit {
+            return Ok(text.into_owned());
+        }
+        (
+            text.chars().take(head).collect::<String>(),
+            text.chars()
+                .rev()
+                .take(tail)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>(),
+        )
+    } else {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        (&mut file).take((head as u64) * 4).read_to_end(&mut a)?;
+        file.seek(SeekFrom::Start(size - (tail as u64) * 4))?;
+        file.read_to_end(&mut b)?;
+        (
+            String::from_utf8_lossy(&a).chars().take(head).collect(),
+            String::from_utf8_lossy(&b)
+                .chars()
+                .rev()
+                .take(tail)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+        )
+    };
     Ok(format!(
-        "{}\n[output truncated; full log: {}]\n{}",
-        String::from_utf8_lossy(&start),
-        display_path(path),
-        String::from_utf8_lossy(&end)
+        "{start}\n[output truncated; full log: {}]\n{end}",
+        display_path(path)
     ))
 }
 fn filter_environment(cmd: &mut Command, policy: &serde_json::Value) -> Result<()> {
@@ -162,6 +185,7 @@ pub fn run(
     cmd.args(["-lc", command])
         .current_dir(cwd)
         .env("FREEHAND_SESSION", display_path(session))
+        .env("FREEHAND_RUST_SESSION", session)
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);

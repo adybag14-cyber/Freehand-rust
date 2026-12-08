@@ -13,6 +13,8 @@ use tempfile::TempDir;
 mod features;
 #[path = "cli/protocols.rs"]
 mod protocols;
+#[path = "cli/surface.rs"]
+mod surface;
 
 struct Mock {
     base: String,
@@ -112,7 +114,7 @@ impl Sandbox {
         self.cmd().args(args).output().unwrap()
     }
     fn config(&self, p: &str, base: &str) {
-        fs::write(self.home.join("config.json"),json!({"model":"fixture","provider":p,"api_base":base,"auth":"none","request_max_retries":0,"max_turns":5}).to_string()).unwrap()
+        fs::write(self.home.join("config.json"),json!({"model":"fixture","provider":p,"api_base":base,"auth":"none","request_max_retries":0,"stream_max_retries":0,"max_turns":5}).to_string()).unwrap()
     }
 }
 fn success(o: Output) -> String {

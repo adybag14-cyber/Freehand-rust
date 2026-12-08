@@ -90,7 +90,7 @@ freehand mcp remove docs
 
 ## Port coverage
 
-The [CLI coverage record](CLI-PARITY.md) tracks the command surface and behavior against the pinned Microsoft revision. The port includes a native terminal editor, workspace snapshots and undo, request tracing, optional compaction, cloud service presets, and an ACP v1 stdio adapter. The browser and Electron workbenches are separate upstream interfaces.
+The [CLI coverage record](CLI-PARITY.md) tracks the command surface and behavior against the pinned Microsoft revision. The port includes a native terminal editor, workspace snapshots and undo, request tracing, optional compaction, cloud service presets, and an ACP v1 stdio adapter. All 14 upstream terminal/editor subcommands are represented. The browser and Electron workbenches are separate upstream interfaces.
 
 The optional Copilot integration uses Microsoft's Rust SDK 2.0.6. Build with `cargo install --locked --git https://github.com/adybag14-cyber/Freehand-rust --features copilot-bundled` for the SDK-managed runtime, or use `--features copilot-sdk` and set `FREEHAND_COPILOT_LIBRARY` to the matching native runtime library. GitHub's CI executable includes the local-runtime adapter. Then run `freehand login copilot`. The SDK keeps its sign-in in its own directory and enforces managed-policy checks before and after each model turn.
 
@@ -105,6 +105,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
 ```
+
+The terminal queues new messages while a model works. On supported Responses connections, WebSocket steering can deliver an instruction during the current response. Use Esc or Ctrl-C to stop a turn, press Esc twice for rewind, Ctrl-F for conversation search, Ctrl-O for tool outputs, and Alt-P for the model picker. Paste an image with Ctrl-V or type its quoted path.
 
 The integration tests run the compiled CLI against local scripted HTTP servers and real Bash processes. They cover provider request formats, transcript edits and recovery, session operations, command review, timeouts and MCP. The browser sign-in test exercises a loopback callback with a simulated identity provider. CI runs on Windows, Linux and macOS.
 

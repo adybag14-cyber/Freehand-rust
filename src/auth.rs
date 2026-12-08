@@ -266,15 +266,60 @@ pub fn logout(home: &Path) -> Result<()> {
     let path = home.join("auth.json");
     let mut data = settings::optional(&path)?;
     if let Some(id) = data["active"].as_str().map(str::to_owned) {
-        if let Some(m) = data["accounts"].as_object_mut() {
-            m.remove(&id);
+        let acct = &mut data["accounts"][&id];
+        if let Some(refresh) = acct["refresh_token"].as_str() {
+            let revoke = (|| -> Result<()> {
+                let http = client()?;
+                let config: Value = http
+                    .get(format!("{ISSUER}/.well-known/openid-configuration"))
+                    .send()?
+                    .error_for_status()?
+                    .json()?;
+                let url = Url::parse(
+                    config["revocation_endpoint"]
+                        .as_str()
+                        .context("missing revocation endpoint")?,
+                )?;
+                ensure!(
+                    url.scheme() == "https"
+                        && url.host_str().is_some_and(|h| h.ends_with(".openai.com")),
+                    "invalid revocation endpoint"
+                );
+                http.post(url)
+                    .form(&[
+                        ("token", refresh),
+                        (
+                            "client_id",
+                            acct["client_id"].as_str().context("missing client ID")?,
+                        ),
+                        ("token_type_hint", "refresh_token"),
+                    ])
+                    .send()?
+                    .error_for_status()?;
+                Ok(())
+            })();
+            if revoke.is_err() {
+                eprintln!("Local sign-in cleared. Remote token revocation could not be confirmed.");
+            }
         }
-        data["active"] = Value::Null;
+        if let Some(map) = acct.as_object_mut() {
+            for key in ["access_token", "refresh_token", "id_token", "expires_at"] {
+                map.remove(key);
+            }
+            map.insert("plan_usage".into(), json!(false));
+        }
         settings::save(&path, &data)?;
     }
     Ok(())
 }
 pub fn credential(home: &Path, cfg: &Config) -> Result<(Option<String>, bool)> {
+    credential_after(home, cfg, None)
+}
+pub fn credential_after(
+    home: &Path,
+    cfg: &Config,
+    rejected: Option<&str>,
+) -> Result<(Option<String>, bool)> {
     if cfg.provider == Provider::Copilot {
         ensure!(
             crate::copilot::ready_status(home)?["authenticated"] == true,
@@ -319,7 +364,9 @@ pub fn credential(home: &Path, cfg: &Config) -> Result<(Option<String>, bool)> {
         data = settings::optional(&path)?;
         let id = token_string(&data, "active").context("run freehand login")?;
         let acct = &mut data["accounts"][&id];
-        if acct["expires_at"].as_f64().unwrap_or_default() <= (now() + 300) as f64 {
+        if acct["expires_at"].as_f64().unwrap_or_default() <= (now() + 300) as f64
+            || rejected.is_some_and(|key| acct["access_token"] == key)
+        {
             let fresh = exchange(&[
                 ("grant_type", "refresh_token"),
                 ("client_id", &token_string(acct, "client_id")?),

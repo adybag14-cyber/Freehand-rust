@@ -15,6 +15,8 @@ use std::{
 };
 
 mod persistent;
+pub mod scoped;
+type Cancel = (std::sync::Arc<std::sync::atomic::AtomicU64>, u64);
 const VERSION: &str = "2025-06-18";
 #[derive(Subcommand)]
 pub enum McpCommand {
@@ -104,13 +106,20 @@ enum Transport {
 }
 impl Transport {
     fn connect(spec: &Value, timeout: Duration) -> Result<Self> {
+        let value = |s: &str| {
+            if spec["literal"] == true {
+                s.to_owned()
+            } else {
+                expand(s)
+            }
+        };
         if let Some(url) = spec["url"].as_str() {
             let mut headers = reqwest::header::HeaderMap::new();
             if let Some(h) = spec["headers"].as_object() {
                 for (k, v) in h {
                     headers.insert(
                         reqwest::header::HeaderName::from_bytes(k.as_bytes())?,
-                        expand(v.as_str().context("invalid MCP header")?).parse()?,
+                        value(v.as_str().context("invalid MCP header")?).parse()?,
                     );
                 }
             }
@@ -133,9 +142,10 @@ impl Transport {
         }
         if let Some(env) = spec["env"].as_object() {
             for (k, v) in env {
-                cmd.env(k, expand(v.as_str().context("invalid MCP env value")?));
+                cmd.env(k, value(v.as_str().context("invalid MCP env value")?));
             }
         }
+        cmd.env_remove("FREEHAND_ACP_ROUTE");
         if let Some(cwd) = spec["cwd"].as_str() {
             cmd.current_dir(cwd);
         }
@@ -158,7 +168,7 @@ impl Transport {
         });
         Ok(Self::Stdio(ChildServer { child, input, rx }))
     }
-    fn send(&mut self, req: Value, timeout: Duration) -> Result<Value> {
+    fn send(&mut self, req: Value, timeout: Duration, cancel: Option<&Cancel>) -> Result<Value> {
         let id = req.get("id");
         let mut messages = Vec::new();
         match self {
@@ -170,9 +180,19 @@ impl Transport {
                 }
                 let deadline = Instant::now() + timeout;
                 loop {
-                    let msg =
-                        s.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                            .context("MCP server closed or timed out")?;
+                    if let Some((epoch, g)) = cancel {
+                        ensure!(
+                            epoch.load(std::sync::atomic::Ordering::Acquire) == *g,
+                            "MCP request cancelled"
+                        );
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    ensure!(!left.is_zero(), "MCP request timed out");
+                    let msg = match s.rx.recv_timeout(left.min(Duration::from_millis(75))) {
+                        Ok(v) => v,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => bail!("MCP server closed"),
+                    };
                     if msg.get("method").is_some() {
                         if let Some(other) = msg.get("id") {
                             writeln!(
@@ -254,6 +274,7 @@ impl Transport {
     }
 }
 struct Rpc {
+    cancel: Option<Cancel>,
     io: Transport,
     id: u64,
     timeout: Duration,
@@ -264,6 +285,7 @@ impl Rpc {
         self.io.send(
             json!({"jsonrpc":"2.0","method":method,"params":params,"id":self.id}),
             self.timeout,
+            self.cancel.as_ref(),
         )
     }
     fn new(spec: &Value, seconds: u64) -> Result<Self> {
@@ -273,6 +295,7 @@ impl Rpc {
         );
         let timeout = Duration::from_secs(seconds);
         let mut rpc = Self {
+            cancel: None,
             io: Transport::connect(spec, timeout)?,
             id: 0,
             timeout,
@@ -286,6 +309,7 @@ impl Rpc {
         rpc.io.send(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             timeout,
+            rpc.cancel.as_ref(),
         )?;
         Ok(rpc)
     }
@@ -331,6 +355,9 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             persistent::serve(home, name, fingerprint)?
         }
         None | Some(McpCommand::List) => {
+            for n in scoped::names() {
+                println!("{n}")
+            }
             if let Some(m) = cfg["mcp_servers"].as_object() {
                 for name in m.keys() {
                     println!("{name}")
@@ -382,18 +409,13 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             json,
             timeout,
         }) => {
-            let spec = cfg["mcp_servers"].get(name).context("unknown MCP server")?;
-            let all = if spec["persistent"] == true {
-                serde_json::from_value(persistent::invoke(
-                    home,
-                    name,
-                    spec,
-                    json!({"method":"tools/list"}),
-                    *timeout,
-                )?)?
-            } else {
-                Rpc::new(spec, *timeout)?.tools()?
-            };
+            let all: Vec<Value> = serde_json::from_value(invoke(
+                home,
+                &cfg,
+                name,
+                json!({"method":"tools/list"}),
+                *timeout,
+            )?)?;
             if let Some(name) = tool {
                 let t = all
                     .iter()
@@ -420,22 +442,31 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
         }) => {
             let args: Value = serde_json::from_str(arguments)?;
             ensure!(args.is_object(), "expected JSON arguments object");
-            let spec = cfg["mcp_servers"].get(name).context("unknown MCP server")?;
-            let params = json!({"name":tool,"arguments":args});
-            let v = if spec["persistent"] == true {
-                persistent::invoke(
-                    home,
-                    name,
-                    spec,
-                    json!({"method":"tools/call","params":params}),
-                    *timeout,
-                )?
-            } else {
-                Rpc::new(spec, *timeout)?.request("tools/call", params)?
-            };
+            let v = invoke(
+                home,
+                &cfg,
+                name,
+                json!({"method":"tools/call","params":{"name":tool,"arguments":args}}),
+                *timeout,
+            )?;
             println!("{}", serde_json::to_string_pretty(&v)?);
             ensure!(v["isError"] != true, "server reported a tool error");
         }
     }
     Ok(())
+}
+
+fn invoke(home: &Path, cfg: &Value, name: &str, q: Value, timeout: u64) -> Result<Value> {
+    if let Some(v) = scoped::invoke(name, q.clone(), timeout)? {
+        return Ok(v);
+    }
+    let spec = cfg["mcp_servers"].get(name).context("unknown MCP server")?;
+    if spec["persistent"] == true {
+        return persistent::invoke(home, name, spec, q, timeout);
+    }
+    let mut rpc = Rpc::new(spec, timeout)?;
+    if q["method"] == "tools/list" {
+        return Ok(json!(rpc.tools()?));
+    }
+    rpc.request("tools/call", q["params"].clone())
 }

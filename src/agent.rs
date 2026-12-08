@@ -13,7 +13,9 @@ use std::{
     sync::atomic::Ordering,
 };
 
+#[derive(Clone, Copy)]
 pub struct Run<'a> {
+    pub live: Option<&'a crate::live::Input>,
     pub home: &'a Path,
     pub allowed: &'a [String],
     pub interactive: bool,
@@ -21,6 +23,40 @@ pub struct Run<'a> {
 }
 impl Run<'_> {
     pub fn event(&self, v: Value) {
+        if let Some(live) = self.live {
+            match v["type"].as_str() {
+                Some("model_call") => {
+                    live.streamed.store(false, Ordering::Release);
+                    live.first_thought.store(true, Ordering::Release);
+                    live.partial.lock().unwrap().clear();
+                }
+                Some("reasoning") if live.thinking != "off" => {
+                    let t = v["delta"].as_str().unwrap_or("");
+                    if live.thinking == "full" {
+                        eprint!("{}", t.replace('\n', "\r\n"));
+                    } else if live.first_thought.swap(false, Ordering::AcqRel) {
+                        eprintln!(
+                            "Thinking: {}",
+                            t.lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(100)
+                                .collect::<String>()
+                        );
+                    }
+                }
+                Some("text") => {
+                    if let Some(t) = v["delta"].as_str().filter(|s| !s.is_empty()) {
+                        live.streamed.store(true, Ordering::Release);
+                        live.partial.lock().unwrap().push_str(t);
+                        eprint!("{}", t.replace('\n', "\r\n"));
+                        let _ = io::stderr().flush();
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.json {
             println!("{v}");
             let _ = io::stdout().flush();
@@ -54,10 +90,11 @@ impl Run<'_> {
         let seconds = match call.args.get("timeout_s") {
             None => s.config.bash_timeout_s,
             Some(v) => match v.as_u64() {
-                Some(n) if n > 0 => n,
+                Some(n) if (1..=86400).contains(&n) => n,
                 _ => {
                     return Ok(
-                        "bash: timeout_s must be a positive integer; nothing was run".into(),
+                        "bash: timeout_s must be between 1 and 86400 seconds; nothing was run"
+                            .into(),
                     );
                 }
             },
@@ -69,16 +106,22 @@ impl Run<'_> {
                         .into(),
                 );
             }
-            eprint!(
-                "Run this command in {}?\n  {}\n[y/N] ",
-                s.cwd.display(),
-                cmd.escape_debug()
-            );
-            io::stderr().flush()?;
-            let mut answer = String::new();
-            io::stdin().read_line(&mut answer)?;
-            if !matches!(answer.trim(), "y" | "Y" | "yes") {
-                return Ok("User declined the command; nothing was run.".into());
+            if let Some(live) = self.live {
+                if !live.approve(&s.cwd, cmd)? {
+                    return Ok("User declined the command; nothing was run.".into());
+                }
+            } else {
+                eprint!(
+                    "Run this command in {}?\n  {}\n[y/N] ",
+                    s.cwd.display(),
+                    cmd.escape_debug()
+                );
+                io::stderr().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    return Ok("User declined the command; nothing was run.".into());
+                }
             }
         }
         if let Some(reason) = crate::hooks::event(self.home, s, "pre_bash", json!({"command":cmd}))?
@@ -135,6 +178,10 @@ impl Run<'_> {
             }
             fs::remove_file(&recovery)?;
         }
+        crate::history::seed(&s.dir, &s.items)?;
+        if crate::recovery::repair(&mut s.items, s.config.provider) {
+            s.persist()?;
+        }
         let first = s.items.is_empty();
         let text = if first {
             context::initial(self.home, &s.cwd, s.trusted)? + task
@@ -147,17 +194,16 @@ impl Run<'_> {
             good.push(user.clone());
             settings::save(&s.dir.join(".state/rollback.json"), good)?;
         }
+        crate::history::append(&s.dir, std::slice::from_ref(&user))?;
         s.items.push(user);
         s.persist()?;
         let http = provider::client(&s.config)?;
         let cfg = s.config.clone();
-        let session_id = uuid::Uuid::parse_str(&s.id)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
         let endpoint = Endpoint {
+            live: self.live,
             home: self.home,
             config: &cfg,
-            id: &session_id,
+            id: &s.id.clone(),
             http: &http,
         };
         let mut prompt = fs::read_to_string(s.dir.join("prompt.md"))?
@@ -180,6 +226,16 @@ impl Run<'_> {
         let start = s.meter.turn;
         let mut empty = 0;
         loop {
+            ensure!(!shell::INTERRUPTED.load(Ordering::Acquire), "interrupted");
+            if let Some(live) = self.live {
+                let queued = live.drain();
+                if !queued.is_empty() {
+                    for text in queued {
+                        s.items.push(cfg.provider.message(&text, false));
+                    }
+                    s.persist()?;
+                }
+            }
             ensure!(
                 cfg.max_turns == 0 || s.meter.turn - start < cfg.max_turns,
                 "max_turns={} reached",
@@ -238,7 +294,30 @@ impl Run<'_> {
                     overflow = true;
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<HttpFailure>(),
+                        Some(HttpFailure(400 | 422))
+                    ) && crate::recovery::sanitize_unsupported(&mut s.items, &e.to_string()) =>
+                {
+                    s.items.push(cfg.provider.message("[harness] the provider rejected earlier context. The unsupported content was removed.",true));
+                    s.persist()?;
+                    continue;
+                }
+                Err(e) => {
+                    if shell::INTERRUPTED.load(Ordering::Acquire)
+                        && let Some(live) = self.live
+                    {
+                        let partial = live.partial.lock().unwrap().clone();
+                        if !partial.trim().is_empty() {
+                            let it = cfg.provider.assistant(&partial);
+                            crate::history::append(&s.dir, std::slice::from_ref(&it))?;
+                            s.items.push(it);
+                            s.persist()?;
+                        }
+                    }
+                    return Err(e);
+                }
             };
             s.accept()?;
             overflow = false;
@@ -285,6 +364,7 @@ impl Run<'_> {
                 good.extend(tail.iter().cloned());
                 settings::save(&s.dir.join(".state/rollback.json"), good)?;
             }
+            crate::history::append(&s.dir, &tail)?;
             s.items.extend(tail);
             s.persist()?;
             if has_calls {

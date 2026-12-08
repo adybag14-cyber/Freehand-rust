@@ -167,6 +167,7 @@ pub struct Session {
     pub trusted: bool,
     pub last_good: Option<Vec<Value>>,
     _guard: fs::File,
+    _upstream_guard: fs::File,
     saved: Vec<u8>,
 }
 fn transcript_bytes(items: &[Value]) -> Result<Vec<u8>> {
@@ -180,7 +181,11 @@ impl Session {
         let dir = home.join("sessions").join(&id);
         fs::create_dir_all(&dir)?;
         let guard = settings::lock(&dir, "session.lock", false)?;
-        settings::save(&dir.join("config.json"), &config)?;
+        let upstream_guard = settings::lock(&dir.join(".state"), "session.lock", false)?;
+        let mut stored = serde_json::to_value(&config)?;
+        stored["workdir"] = json!(cwd);
+        stored["project_instructions"] = json!(trusted);
+        settings::save(&dir.join("config.json"), &stored)?;
         settings::write(
             &dir.join("prompt.md"),
             include_bytes!("../assets/prompt.md"),
@@ -199,6 +204,7 @@ impl Session {
             trusted,
             last_good: None,
             _guard: guard,
+            _upstream_guard: upstream_guard,
             saved: vec![],
         };
         s.persist()?;
@@ -211,12 +217,28 @@ impl Session {
     pub fn open(entry: Entry) -> Result<Self> {
         let dir = entry.dir;
         let guard = settings::lock(&dir, "session.lock", false)?;
-        let mut config: Config = serde_json::from_value(settings::read(&dir.join("config.json"))?)?;
+        let upstream_guard = settings::lock(&dir.join(".state"), "session.lock", false)?;
+        let raw_cfg = settings::read(&dir.join("config.json"))?;
+        let mut config = Config::from_value(raw_cfg.clone())?;
         config.resolve()?;
         let meta = settings::read(&dir.join("session.json"))?;
         let state = settings::optional(&dir.join(".state/meta.json"))?;
         let transcript = dir.join("transcript.json");
-        let raw = fs::read(&transcript)?;
+        let raw = if transcript.try_exists()? {
+            fs::read(&transcript)?
+        } else if state.get("checkpoint").is_some() || state["turn"].as_u64().unwrap_or(0) == 0 {
+            let raw = transcript_bytes(
+                &state
+                    .get("checkpoint")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            )?;
+            settings::write(&transcript, &raw)?;
+            raw
+        } else {
+            bail!("saved session transcript is missing")
+        };
         let (items, saved) = if let Some(checkpoint) = state.get("checkpoint") {
             let items = items(checkpoint.clone())?;
             let saved = transcript_bytes(&items)?;
@@ -229,7 +251,17 @@ impl Session {
         } else {
             (items(serde_json::from_slice(&raw)?)?, raw)
         };
-        let meter = serde_json::from_value(state)?;
+        let mut meter: Meter = serde_json::from_value(state.clone())?;
+        if meter.start == 0 {
+            meter.start = state["t0"]
+                .as_f64()
+                .map(|v| v as u64)
+                .unwrap_or_else(auth::now);
+        }
+        if state["cost_known"] == false {
+            meter.cost_usd = None;
+        }
+
         let good_path = dir.join(".state/rollback.json");
         let last_good = if good_path.is_file() {
             Some(self::items(settings::read(&good_path)?)?)
@@ -243,15 +275,34 @@ impl Session {
             config,
             items,
             meter,
-            trusted: meta["trusted"] == true,
+            trusted: meta["trusted"]
+                .as_bool()
+                .unwrap_or(raw_cfg["project_instructions"] == true),
             last_good,
             _guard: guard,
+            _upstream_guard: upstream_guard,
             saved,
         })
     }
+    pub fn save_config(&self) -> Result<()> {
+        let path = self.dir.join("config.json");
+        let mut cfg = settings::optional(&path)?;
+        cfg.as_object_mut().unwrap().extend(
+            serde_json::to_value(&self.config)?
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        settings::save(&path, &cfg)
+    }
     pub fn persist(&mut self) -> Result<()> {
         let raw = transcript_bytes(&self.items)?;
-        let mut state = serde_json::to_value(&self.meter)?;
+        let mut state = settings::optional(&self.dir.join(".state/meta.json"))?;
+        let own = serde_json::to_value(&self.meter)?;
+        state
+            .as_object_mut()
+            .unwrap()
+            .extend(own.as_object().unwrap().clone());
         state["checkpoint"] = json!(self.items);
         state["previous_sha"] = json!(format!("{:x}", Sha256::digest(&self.saved)));
         settings::save(&self.dir.join(".state/meta.json"), &state)?;

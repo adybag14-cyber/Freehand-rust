@@ -17,6 +17,7 @@ struct Active {
     cancelled: bool,
 }
 struct Open {
+    broker: crate::mcp::scoped::Broker,
     cwd: PathBuf,
     active: Arc<Mutex<Option<Active>>>,
     _owner: fs::File,
@@ -45,21 +46,93 @@ fn text_update(id: &str, kind: &str, text: &str) -> Result<()> {
     )
 }
 fn replay(s: &session::Session) -> Result<()> {
-    for it in &s.items {
+    fn call(id: &str, tool: &Value, name: &Value, args: &Value) -> Result<()> {
+        update(
+            id,
+            json!({"sessionUpdate":"tool_call","toolCallId":tool,"title":name,"kind":"execute","status":"in_progress","rawInput":args}),
+        )
+    }
+    fn result(id: &str, tool: &Value, output: &Value) -> Result<()> {
+        update(
+            id,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":"completed","content":[{"type":"content","content":{"type":"text","text":output.as_str().map(str::to_owned).unwrap_or_else(||output.to_string())}}]}),
+        )
+    }
+    for it in crate::history::read(&s.dir)? {
+        match it["type"].as_str() {
+            Some("function_call") => {
+                call(&s.id, &it["call_id"], &it["name"], &it["arguments"])?;
+                continue;
+            }
+            Some("function_call_output") => {
+                result(&s.id, &it["call_id"], &it["output"])?;
+                continue;
+            }
+            Some("reasoning") => {
+                for p in it["summary"].as_array().into_iter().flatten() {
+                    if let Some(t) = p["text"].as_str() {
+                        text_update(&s.id, "agent_thought_chunk", t)?;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if it["role"] == "tool" {
+            result(&s.id, &it["tool_call_id"], &it["content"])?;
+            continue;
+        }
         let kind = match it["role"].as_str() {
             Some("assistant") => "agent_message_chunk",
             Some("user") => "user_message_chunk",
             _ => continue,
         };
-        let content = &it["content"];
-        if let Some(txt) = content.as_str() {
-            text_update(&s.id, kind, txt)?
-        } else if let Some(parts) = content.as_array() {
-            for p in parts {
-                if let Some(txt) = p["text"].as_str() {
-                    text_update(&s.id, kind, txt)?
+        if let Some(t) = it["content"]
+            .as_str()
+            .filter(|t| !t.starts_with("[harness]"))
+        {
+            text_update(&s.id, kind, t)?;
+        }
+        for p in it["content"].as_array().into_iter().flatten() {
+            match p["type"].as_str() {
+                Some("text" | "input_text" | "output_text") => {
+                    if let Some(t) = p["text"].as_str().filter(|t| !t.starts_with("[harness]")) {
+                        text_update(&s.id, kind, t)?
+                    }
                 }
+                Some("tool_use") => call(&s.id, &p["id"], &p["name"], &p["input"])?,
+                Some("tool_result") => result(&s.id, &p["tool_use_id"], &p["content"])?,
+                Some("thinking") => {
+                    if let Some(t) = p["thinking"].as_str() {
+                        text_update(&s.id, "agent_thought_chunk", t)?
+                    }
+                }
+                Some("image") => update(
+                    &s.id,
+                    json!({"sessionUpdate":kind,"content":{"type":"image","data":p["source"]["data"],"mimeType":p["source"]["media_type"]}}),
+                )?,
+                Some("image_url" | "input_image") => {
+                    if let Some((mime, raw)) = p["image_url"]
+                        .as_str()
+                        .or_else(|| p["image_url"]["url"].as_str())
+                        .and_then(|u| u.strip_prefix("data:")?.split_once(";base64,"))
+                    {
+                        update(
+                            &s.id,
+                            json!({"sessionUpdate":kind,"content":{"type":"image","data":raw,"mimeType":mime}}),
+                        )?
+                    }
+                }
+                _ => {}
             }
+        }
+        for c in it["tool_calls"].as_array().into_iter().flatten() {
+            call(
+                &s.id,
+                &c["id"],
+                &c["function"]["name"],
+                &c["function"]["arguments"],
+            )?;
         }
     }
     Ok(())
@@ -111,6 +184,7 @@ fn prompt(
     for command in &args.allow_command {
         cmd.arg("--allow-command").arg(command);
     }
+    opened.broker.env(&mut cmd);
     let mut child = cmd
         .current_dir(&opened.cwd)
         .stdin(Stdio::piped())
@@ -173,11 +247,6 @@ fn open(
         "cwd must be an existing absolute directory"
     );
     ensure!(
-        params["mcpServers"].is_null()
-            || params["mcpServers"].as_array().is_some_and(Vec::is_empty),
-        "client-supplied MCP bindings are unavailable in this adapter"
-    );
-    ensure!(
         opened.len() < 64
             || (load
                 && params["sessionId"]
@@ -204,11 +273,17 @@ fn open(
             context::trusted(home, cwd)?,
         )?
     };
-    if !opened.contains_key(&s.id) {
+    let make_broker =
+        || crate::mcp::scoped::Broker::start(home, &s.dir, cwd, &params["mcpServers"]);
+    if let Some(prior) = opened.get_mut(&s.id) {
+        prior.broker = make_broker()?;
+    } else {
         let owner = settings::lock(&s.dir, "acp.lock", false)?;
+        let broker = make_broker()?;
         opened.insert(
             s.id.clone(),
             Open {
+                broker,
                 cwd: cwd.to_owned(),
                 active: Arc::new(Mutex::new(None)),
                 _owner: owner,
@@ -267,7 +342,7 @@ pub fn serve(home: &Path, args: &Args) -> Result<()> {
                 initialized = true;
                 Ok(
                     json!({"protocolVersion":1,"agentInfo":{"name":"freehand","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true,"image":true},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[]}),
+                    "agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true,"image":true},"mcpCapabilities":{"http":true,"sse":false}},"authMethods":[]}),
                 )
             }
             "initialize" => Err(anyhow::anyhow!("invalid or repeated initialize")),
@@ -281,6 +356,7 @@ pub fn serve(home: &Path, args: &Args) -> Result<()> {
                     .and_then(|id| opened.get_key_value(id))
                 {
                     Some((_, s)) if method == "session/cancel" => {
+                        s.broker.cancel();
                         if let Some(a) = s.active.lock().unwrap().as_mut() {
                             a.cancelled = true;
                             a.input.take();
@@ -316,6 +392,7 @@ pub fn serve(home: &Path, args: &Args) -> Result<()> {
         }
     }
     for s in opened.values() {
+        s.broker.cancel();
         if let Some(a) = s.active.lock().unwrap().as_mut() {
             a.cancelled = true;
             a.input.take();

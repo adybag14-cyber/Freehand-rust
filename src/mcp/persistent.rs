@@ -80,6 +80,21 @@ pub fn invoke(
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::{
+                    Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+                    System::Console::{
+                        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+                    },
+                };
+                // With a piped caller Windows can otherwise pass its original stdout/stderr
+                // handles as well as the three NUL handles requested for the detached broker.
+                for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                    // SAFETY: these are borrowed process handles. No handle is closed or used as memory.
+                    let h = unsafe { GetStdHandle(kind) };
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+                    }
+                }
                 cmd.creation_flags(0x08000000);
             }
             let mut child = cmd.spawn()?;
