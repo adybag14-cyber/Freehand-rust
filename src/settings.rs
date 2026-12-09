@@ -216,6 +216,9 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 pub fn lock(dir: &Path, name: &str, wait: bool) -> Result<fs::File> {
     fs::create_dir_all(dir)?;
+    lock_existing_dir(dir, name, wait)
+}
+pub fn lock_existing_dir(dir: &Path, name: &str, wait: bool) -> Result<fs::File> {
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)

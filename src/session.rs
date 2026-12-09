@@ -157,46 +157,74 @@ pub fn entries(home: &Path) -> Result<Vec<Entry>> {
     all.sort_by_key(|e| std::cmp::Reverse(e.updated));
     Ok(all)
 }
-pub fn remove(home: &Path, entry: &Entry) -> Result<()> {
+/// Hide the discovery marker while transferring an idle session. Windows requires
+/// child file handles to be closed before their parent directory can move.
+fn move_idle(home: &Path, entry: &Entry, target: &Path, to_trash: bool) -> Result<()> {
     let root = home.canonicalize()?;
     ensure!(
         entry.dir.canonicalize()? == root.join("sessions").join(&entry.id),
         "invalid session directory"
     );
+    ensure!(!target.try_exists()?, "destination session already exists");
+    let lock = settings::lock_existing_dir(&entry.dir, "session.lock", false)?;
+    let upstream = settings::lock(&entry.dir.join(".state"), "session.lock", false)?;
+    let marker = entry.dir.join("session.json");
+    let temporary = format!(".moving-{}.json", uuid::Uuid::new_v4());
+    fs::rename(&marker, entry.dir.join(&temporary)).context("hide the session before moving it")?;
+    if to_trash && let Err(e) = settings::write(&entry.dir.join(".trashed-at"), b"") {
+        fs::rename(entry.dir.join(&temporary), &marker)?;
+        return Err(e);
+    }
+    drop(upstream);
+    drop(lock);
+    if let Err(e) = fs::rename(&entry.dir, target) {
+        fs::rename(entry.dir.join(&temporary), &marker)?;
+        if to_trash {
+            fs::remove_file(entry.dir.join(".trashed-at"))?;
+        }
+        return Err(e).context("move the idle session");
+    }
+    fs::rename(target.join(&temporary), target.join("session.json"))?;
+    Ok(())
+}
+pub fn trash(home: &Path, entry: &Entry) -> Result<()> {
+    let trash = home.join("trash");
+    fs::create_dir_all(&trash)?;
+    ensure!(
+        trash.canonicalize()? == home.canonicalize()?.join("trash"),
+        "invalid trash directory"
+    );
+    let mut target = trash.join(&entry.id);
+    if target.try_exists()? {
+        target = trash.join(format!("{}-{}", entry.id, auth::now()));
+    }
+    move_idle(home, entry, &target, true)
+}
+pub fn remove(home: &Path, entry: &Entry) -> Result<()> {
     let trace = home.join("trace").join(&entry.id);
-    if trace.try_exists()? {
+    let have_trace = trace.try_exists()?;
+    if have_trace {
         ensure!(
-            trace.canonicalize()? == root.join("trace").join(&entry.id),
+            trace.canonicalize()? == home.canonicalize()?.join("trace").join(&entry.id),
             "invalid trace directory"
         );
     }
-    let lock = settings::lock(&entry.dir, "session.lock", false)?;
-    let upstream = settings::lock(&entry.dir.join(".state"), "session.lock", false)?;
     let holder = tempfile::Builder::new()
         .prefix(".removing-")
-        .tempdir_in(home)?;
-    let target = holder.path().join("session");
-    // Windows cannot move the directory while its lock files are open. Move the
-    // public session marker under both locks so a new opener cannot take ownership.
-    let marker = entry.dir.join("session.json");
-    let hidden = holder.path().join("session.json");
-    fs::rename(&marker, &hidden).context("hide the session before deletion")?;
-    drop(upstream);
-    drop(lock);
-    if let Err(e) = fs::rename(&entry.dir, &target) {
-        fs::rename(&hidden, &marker).context("restore the session after a failed move")?;
-        return Err(e).context("move the idle session for deletion");
+        .tempdir_in(home)?
+        .keep();
+    let target = holder.join("session");
+    if let Err(err) = move_idle(home, entry, &target, false) {
+        // Only remove an empty staging folder. A failed rollback stays recoverable.
+        let _ = fs::remove_dir(&holder);
+        return Err(err);
     }
-    if trace.try_exists()?
-        && let Err(e) = fs::rename(&trace, holder.path().join("trace"))
-    {
-        let held = holder.keep();
-        fs::rename(held.join("session"), &entry.dir)?;
-        fs::rename(held.join("session.json"), &marker)?;
-        fs::remove_dir(held)?;
+    if have_trace && let Err(e) = fs::rename(&trace, holder.join("trace")) {
+        fs::rename(&target, &entry.dir)?;
+        fs::remove_dir(&holder)?;
         return Err(e.into());
     }
-    holder.close().context("delete the session and trace")?;
+    fs::remove_dir_all(holder).context("delete the session and trace")?;
     Ok(())
 }
 pub fn find(home: &Path, prefix: &str) -> Result<Entry> {
@@ -308,12 +336,12 @@ impl Session {
     }
     pub fn open(entry: Entry) -> Result<Self> {
         let dir = entry.dir;
-        let guard = settings::lock(&dir, "session.lock", false)?;
+        let guard = settings::lock_existing_dir(&dir, "session.lock", false)?;
+        let meta = settings::read(&dir.join("session.json"))?;
         let upstream_guard = settings::lock(&dir.join(".state"), "session.lock", false)?;
         let raw_cfg = settings::read(&dir.join("config.json"))?;
         let mut config = Config::from_value(raw_cfg.clone())?;
         config.resolve()?;
-        let meta = settings::read(&dir.join("session.json"))?;
         let state = settings::optional(&dir.join(".state/meta.json"))?;
         let transcript = dir.join("transcript.json");
         let raw = if transcript.try_exists()? {
@@ -531,5 +559,25 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trash_refuses_busy_sessions_and_moves_the_idle_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("state");
+        let session = Session::new(&home, root.path(), Config::default(), false).unwrap();
+        let entry = find(&home, &session.id).unwrap();
+        assert!(trash(&home, &entry).is_err());
+        assert!(entry.dir.join("session.json").is_file());
+        drop(session);
+        trash(&home, &entry).unwrap();
+        let moved = home.join("trash").join(&entry.id);
+        assert!(moved.join(".trashed-at").is_file());
+        assert!(moved.join("session.json").is_file());
+        assert!(find(&home, &entry.id).is_err());
     }
 }

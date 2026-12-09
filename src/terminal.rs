@@ -262,16 +262,10 @@ pub fn pick(home: &Path, cwd: &Path, all: bool) -> Result<Option<session::Entry>
             }
             menu::Select::Delete(i) => {
                 let entry = &entries[i];
-                if crate::confirm(&format!("Move {} to the local trash?", entry.id))? {
-                    let guard = settings::lock(&entry.dir, "session.lock", false);
-                    if let Ok(_guard) = guard {
-                        let trash = home.join("trash");
-                        fs::create_dir_all(&trash)?;
-                        settings::write(&entry.dir.join(".trashed-at"), b"")?;
-                        fs::rename(&entry.dir, trash.join(&entry.id))?;
-                    } else {
-                        eprintln!("This session is open.");
-                    }
+                if crate::confirm(&format!("Move {} to the local trash?", entry.id))?
+                    && let Err(e) = session::trash(home, entry)
+                {
+                    eprintln!("Could not move the session to the trash: {e}");
                 }
             }
         }
