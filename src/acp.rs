@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
@@ -16,20 +16,24 @@ struct Active {
     input: Option<ChildStdin>,
     cancelled: bool,
 }
+#[derive(Debug)]
+struct Fault(i32, &'static str);
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+impl std::error::Error for Fault {}
 struct Open {
+    refresh: Arc<std::sync::atomic::AtomicBool>,
+    dir: PathBuf,
     broker: crate::mcp::scoped::Broker,
     cwd: PathBuf,
     active: Arc<Mutex<Option<Active>>>,
     _owner: fs::File,
 }
-fn send(v: Value) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    serde_json::to_writer(&mut out, &v)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
-}
+mod stdio;
+use stdio::send;
 fn reply(id: &Value, result: Value) -> Result<()> {
     send(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
@@ -157,6 +161,10 @@ fn stream_event(sid: &str, event: &Value, tool: &mut String) -> Result<()> {
                 json!({"sessionUpdate":"tool_call","toolCallId":tool,"title":event["args"]["description"].as_str().unwrap_or("Run command"),"kind":"execute","status":"in_progress","rawInput":event["args"]}),
             )?;
         }
+        Some("tool_output") if !tool.is_empty() => update(
+            sid,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":"in_progress","content":[{"type":"content","content":{"type":"text","text":event["output"]}}]}),
+        )?,
         Some("tool_end") => {
             let output = event["result"].as_str().unwrap_or("");
             update(
@@ -177,14 +185,22 @@ fn prompt(
     ids: &Ids,
 ) -> Result<thread::JoinHandle<()>> {
     Content::parse(blocks)?;
+    let guard = settings::lock(&opened.dir.join(".state"), "session.lock", false)?;
+    drop(guard);
     let mut state = opened.active.lock().unwrap();
-    ensure!(state.is_none(), "session is busy");
+    if state.is_some() {
+        return Err(Fault(-32000, "A prompt is already running in this session.").into());
+    }
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["--resume", sid, "-p", "-", "--content-blocks", "--json"]);
     for command in &args.allow_command {
         cmd.arg("--allow-command").arg(command);
     }
     opened.broker.env(&mut cmd);
+    let refresh = Arc::clone(&opened.refresh);
+    if refresh.load(std::sync::atomic::Ordering::Acquire) {
+        cmd.env("FREEHAND_ACP_REFRESH", "1");
+    }
     let mut child = cmd
         .current_dir(&opened.cwd)
         .stdin(Stdio::piped())
@@ -205,14 +221,28 @@ fn prompt(
     let rid = rid.clone();
     let ids = Arc::clone(ids);
     Ok(thread::spawn(move || {
-        let mut completed = false;
+        let mut outcome = String::new();
+        let mut streamed = false;
         let mut tool = String::new();
         for line in BufReader::new(output).lines().map_while(Result::ok) {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 break;
             };
+            if v["type"] == "model_call" {
+                streamed = false;
+                refresh.store(false, std::sync::atomic::Ordering::Release);
+            }
+            if v["type"] == "text" {
+                streamed = true;
+            }
             if v["type"] == "result" {
-                completed = v["status"] == "done";
+                if !streamed
+                    && matches!(v["status"].as_str(), Some("done" | "replied"))
+                    && let Some(t) = v["summary"].as_str().filter(|s| !s.is_empty())
+                {
+                    let _ = text_update(&sid, "agent_message_chunk", t);
+                }
+                outcome = v["status"].as_str().unwrap_or("error").to_owned();
             } else if stream_event(&sid, &v, &mut tool).is_err() {
                 break;
             }
@@ -220,16 +250,26 @@ fn prompt(
         let status = child.wait().ok();
         let mut state = active.lock().unwrap();
         let cancelled = state.take().is_some_and(|v| v.cancelled);
-        let _ = if cancelled {
-            reply(&rid, json!({"stopReason":"cancelled"}))
-        } else if completed && status.is_some_and(|s| s.success()) {
-            reply(&rid, json!({"stopReason":"end_turn"}))
-        } else {
+        let _ = if outcome == "not_sent" {
             error(
                 &rid,
                 -32000,
-                "Freehand could not complete this turn. Check the local provider settings and sign-in.",
+                "Session is running in another Freehand process; the prompt was not sent.",
             )
+        } else if cancelled {
+            reply(&rid, json!({"stopReason":"cancelled"}))
+        } else {
+            match (outcome.as_str(), status.is_some_and(|s| s.success())) {
+                ("done" | "replied", true) => reply(&rid, json!({"stopReason":"end_turn"})),
+                ("stopped_max_turns", _) => reply(&rid, json!({"stopReason":"max_turn_requests"})),
+                ("stopped_refusal", _) => reply(&rid, json!({"stopReason":"refusal"})),
+                ("context_full", _) => reply(&rid, json!({"stopReason":"max_tokens"})),
+                _ => error(
+                    &rid,
+                    -32603,
+                    "The Freehand turn failed or reached a usage limit.",
+                ),
+            }
         };
         ids.lock().unwrap().remove(&rid.to_string());
     }))
@@ -244,7 +284,7 @@ fn open(
     let cwd = Path::new(params["cwd"].as_str().context("missing cwd")?);
     ensure!(
         cwd.is_absolute() && cwd.is_dir(),
-        "cwd must be an existing absolute directory"
+        "cwd must be an existing absolute directory."
     );
     ensure!(
         opened.len() < 64
@@ -254,6 +294,8 @@ fn open(
                     .is_some_and(|id| opened.contains_key(id))),
         "too many sessions"
     );
+    let global = settings::optional(&home.join("config.json"))?;
+    let specs = crate::mcp::scoped::validate(&params["mcpServers"], cwd, &global["mcp_servers"])?;
     let s = if load {
         let id = params["sessionId"].as_str().context("missing sessionId")?;
         let e = session::find(home, id)?;
@@ -266,23 +308,28 @@ fn open(
         }
         session::Session::open(e)?
     } else {
-        session::Session::new(
+        session::Session::create(
             home,
             cwd,
             config(home, args, true)?,
             context::trusted(home, cwd)?,
+            true,
         )?
     };
-    let make_broker =
-        || crate::mcp::scoped::Broker::start(home, &s.dir, cwd, &params["mcpServers"]);
+    let make_broker = || crate::mcp::scoped::Broker::start(&s.dir, specs);
     if let Some(prior) = opened.get_mut(&s.id) {
         prior.broker = make_broker()?;
+        prior
+            .refresh
+            .store(!s.items.is_empty(), std::sync::atomic::Ordering::Release);
     } else {
         let owner = settings::lock(&s.dir, "acp.lock", false)?;
         let broker = make_broker()?;
         opened.insert(
             s.id.clone(),
             Open {
+                refresh: Arc::new((load && !s.items.is_empty()).into()),
+                dir: s.dir.clone(),
                 broker,
                 cwd: cwd.to_owned(),
                 active: Arc::new(Mutex::new(None)),
@@ -302,95 +349,120 @@ pub fn serve(home: &Path, args: &Args) -> Result<()> {
     let mut opened = HashMap::<String, Open>::new();
     let mut workers: Vec<thread::JoinHandle<()>> = vec![];
     let ids: Ids = Default::default();
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    loop {
-        let mut frame = Vec::new();
-        let bytes = (&mut input)
-            .take(MAX_FRAME + 1)
-            .read_until(b'\n', &mut frame)?;
-        if bytes == 0 {
-            break;
-        }
-        if bytes as u64 > MAX_FRAME {
-            error(&Value::Null, -32700, "oversized ACP frame")?;
-            break;
-        }
-        let Ok(msg) = serde_json::from_slice::<Value>(&frame) else {
-            error(&Value::Null, -32700, "invalid JSON")?;
-            continue;
-        };
-        let id = &msg["id"];
-        let notify = msg.get("id").is_none();
-        let method = msg["method"].as_str().unwrap_or("");
-        if msg["jsonrpc"] != "2.0"
-            || method.is_empty()
-            || !(notify || id.is_number() || id.is_string())
-        {
-            error(id, -32600, "invalid request")?;
-            continue;
-        }
-        if !notify && !ids.lock().unwrap().insert(id.to_string()) {
-            error(&Value::Null, -32600, "duplicate outstanding request ID")?;
-            continue;
-        }
-        let p = &msg["params"];
-        let result = match method {
-            "initialize"
-                if !initialized && p["protocolVersion"].as_u64().is_some_and(|v| v >= 1) =>
+    let input = stdio::input()?;
+    let result = (|| -> Result<()> {
+        while !stdio::stopped() {
+            let frame = match input.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(frame) => frame?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            };
+            let bytes = frame.len();
+            if bytes as u64 > MAX_FRAME {
+                error(&Value::Null, -32700, "oversized ACP frame")?;
+                break;
+            }
+            let Ok(msg) = serde_json::from_slice::<Value>(&frame) else {
+                error(&Value::Null, -32700, "Parse error")?;
+                continue;
+            };
+            let id = &msg["id"];
+            let notify = msg.get("id").is_none();
+            let method = msg["method"].as_str().unwrap_or("");
+            if msg["jsonrpc"] != "2.0"
+                || !msg["method"].is_string()
+                || !(id.is_null() || id.is_i64() || id.is_u64() || id.is_string())
             {
-                initialized = true;
-                Ok(
-                    json!({"protocolVersion":1,"agentInfo":{"name":"freehand","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true,"image":true},"mcpCapabilities":{"http":true,"sse":false}},"authMethods":[]}),
-                )
-            }
-            "initialize" => Err(anyhow::anyhow!("invalid or repeated initialize")),
-            _ if !initialized => Err(anyhow::anyhow!("initialize the connection first")),
-            "session/new" | "session/load" => {
-                open(home, args, p, method == "session/load", &mut opened)
-            }
-            "session/prompt" | "session/cancel" => {
-                match p["sessionId"]
-                    .as_str()
-                    .and_then(|id| opened.get_key_value(id))
-                {
-                    Some((_, s)) if method == "session/cancel" => {
-                        s.broker.cancel();
-                        if let Some(a) = s.active.lock().unwrap().as_mut() {
-                            a.cancelled = true;
-                            a.input.take();
-                        }
-                        Ok(json!({}))
-                    }
-                    Some((sid, s)) if !notify => match prompt(sid, s, id, &p["prompt"], args, &ids)
-                    {
-                        Ok(w) => {
-                            workers.retain(|w| !w.is_finished());
-                            workers.push(w);
-                            continue;
-                        }
-                        Err(e) => Err(e),
-                    },
-                    _ => Err(anyhow::anyhow!("unknown session or invalid prompt ID")),
-                }
-            }
-            _ => {
-                if !notify {
-                    error(id, -32601, "method not found")?;
-                    ids.lock().unwrap().remove(&id.to_string());
-                }
+                error(&Value::Null, -32600, "Invalid request")?;
                 continue;
             }
-        };
-        if !notify {
-            match result {
-                Ok(v) => reply(id, v)?,
-                Err(e) => error(id, -32602, &e.to_string())?,
+            if notify && method != "session/cancel" {
+                continue;
+            }
+            if !notify && !ids.lock().unwrap().insert(id.to_string()) {
+                error(&Value::Null, -32600, "Duplicate outstanding request id")?;
+                continue;
+            }
+            let empty = json!({});
+            let p = msg.get("params").unwrap_or(&empty);
+            let result = match method {
+                _ if !p.is_object() => Err(Fault(-32602, "params must be an object.").into()),
+                "initialize" if initialized => Err(Fault(-32600, "Already initialized.").into()),
+                "initialize" if p.get("clientCapabilities").is_some_and(|v| !v.is_object()) => {
+                    Err(Fault(-32602, "clientCapabilities must be an object.").into())
+                }
+                "initialize"
+                    if !initialized && p["protocolVersion"].as_u64().is_some_and(|v| v >= 1) =>
+                {
+                    initialized = true;
+                    Ok(
+                        json!({"protocolVersion":1,"agentInfo":{"name":"freehand","version":env!("CARGO_PKG_VERSION")},
+                    "agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true,"image":true},"mcpCapabilities":{"http":true,"sse":false}},"authMethods":[]}),
+                    )
+                }
+                "initialize" => {
+                    Err(Fault(-32602, "protocolVersion must be a positive integer.").into())
+                }
+                _ if !initialized => Err(Fault(-32600, "Initialize the connection first.").into()),
+                "session/new" | "session/load" => {
+                    open(home, args, p, method == "session/load", &mut opened)
+                }
+                "session/prompt" | "session/cancel" => {
+                    match p["sessionId"]
+                        .as_str()
+                        .and_then(|id| opened.get_key_value(id))
+                    {
+                        Some((_, s)) if method == "session/cancel" => {
+                            s.broker.cancel();
+                            if let Some(a) = s.active.lock().unwrap().as_mut() {
+                                a.cancelled = true;
+                                a.input.take();
+                            }
+                            Ok(json!({}))
+                        }
+                        Some((sid, s)) if !notify => {
+                            match prompt(sid, s, id, &p["prompt"], args, &ids) {
+                                Ok(w) => {
+                                    workers.retain(|w| !w.is_finished());
+                                    workers.push(w);
+                                    continue;
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        _ => Err(Fault(
+                            -32602,
+                            "Unknown sessionId; create or load the session first.",
+                        )
+                        .into()),
+                    }
+                }
+                _ => {
+                    if !notify {
+                        error(id, -32601, "Method not found")?;
+                        ids.lock().unwrap().remove(&id.to_string());
+                    }
+                    continue;
+                }
             };
-            ids.lock().unwrap().remove(&id.to_string());
+            if !notify {
+                match result {
+                    Ok(v) => reply(id, v)?,
+                    Err(e) => {
+                        if let Some(f) = e.downcast_ref::<Fault>() {
+                            error(id, f.0, f.1)?
+                        } else if e.downcast_ref::<settings::Busy>().is_some() {
+                            error(id, -32000, "Session is busy or unavailable.")?
+                        } else {
+                            error(id, -32602, &e.to_string())?
+                        }
+                    }
+                };
+                ids.lock().unwrap().remove(&id.to_string());
+            }
         }
-    }
+        Ok(())
+    })();
     for s in opened.values() {
         s.broker.cancel();
         if let Some(a) = s.active.lock().unwrap().as_mut() {
@@ -401,5 +473,6 @@ pub fn serve(home: &Path, args: &Args) -> Result<()> {
     for w in workers {
         let _ = w.join();
     }
-    Ok(())
+    stdio::flush();
+    result
 }

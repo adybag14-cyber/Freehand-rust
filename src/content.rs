@@ -24,6 +24,10 @@ impl Content {
     pub fn parse(blocks: &Value) -> Result<Self> {
         let mut result = Self::default();
         let mut texts = vec![];
+        ensure!(
+            blocks.as_array().is_some_and(|v| !v.is_empty()),
+            "prompt must be a nonempty list of content blocks."
+        );
         for b in blocks.as_array().context("expected a prompt array")? {
             match b["type"].as_str() {
                 Some("text") => texts.push(b["text"].as_str().context("expected text")?.into()),

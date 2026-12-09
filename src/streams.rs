@@ -17,6 +17,8 @@ pub fn read(
 ) -> Result<Value> {
     let mut data = String::new();
     let mut chat = json!({"role":"assistant","content":""});
+    let mut response_items = BTreeMap::new();
+    let mut event_type = String::new();
     let mut calls = BTreeMap::new();
     let mut message = json!({});
     let mut blocks = BTreeMap::new();
@@ -25,6 +27,10 @@ pub fn read(
     let mut finish = Value::Null;
     for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
         let l = line?;
+        if let Some(ty) = l.strip_prefix("event:") {
+            event_type = ty.trim().to_owned();
+            continue;
+        }
         if let Some(d) = l.strip_prefix("data:") {
             if !data.is_empty() {
                 data.push('\n')
@@ -38,16 +44,36 @@ pub fn read(
         if data == "[DONE]" {
             break;
         }
-        let v: Value = serde_json::from_str(&data)?;
-        data.clear();
+        let payload = std::mem::take(&mut data);
+        let ty = std::mem::take(&mut event_type);
+        let v: Value = match serde_json::from_str(&payload) {
+            Ok(v) => v,
+            Err(_) if provider == Provider::OpenaiResponses => continue,
+            Err(e) => return Err(e.into()),
+        };
         ensure!(
             v.get("error").is_none(),
             "provider reported an error during streaming"
         );
         match provider {
-            Provider::OpenaiResponses => match v["type"].as_str() {
+            Provider::OpenaiResponses => match v["type"].as_str().or(Some(ty.as_str())) {
+                Some("response.output_item.done") if v["item"].is_object() => {
+                    let index = v["output_index"]
+                        .as_u64()
+                        .unwrap_or(response_items.len() as u64);
+                    response_items.insert(index, v["item"].clone());
+                }
                 Some("response.completed" | "response.incomplete") => {
-                    return Ok(v["response"].clone());
+                    let mut final_response = v["response"].clone();
+                    ensure!(
+                        final_response.is_object(),
+                        "missing terminal response object"
+                    );
+                    if !response_items.is_empty() {
+                        final_response["output"] =
+                            json!(response_items.into_values().collect::<Vec<_>>());
+                    }
+                    return Ok(final_response);
                 }
                 Some("response.output_text.delta") => {
                     event(json!({"type":"text","delta":v["delta"]}))
@@ -74,12 +100,42 @@ pub fn read(
                         append(&mut chat, key, &delta[key]);
                     }
                 }
+                if let Some(parts) = delta["reasoning_details"].as_array() {
+                    if !chat["reasoning_details"].is_array() {
+                        chat["reasoning_details"] = json!([])
+                    }
+                    let all = chat["reasoning_details"].as_array_mut().unwrap();
+                    for entry in parts.iter().filter(|it| it.is_object()) {
+                        if let Some(prior) = entry["index"]
+                            .as_u64()
+                            .and_then(|i| all.get_mut(i as usize))
+                            .filter(|v| v["type"] == entry["type"])
+                        {
+                            for (k, v) in entry.as_object().unwrap() {
+                                if matches!(k.as_str(), "text" | "summary" | "data" | "signature")
+                                    && v.is_string()
+                                {
+                                    append(prior, k, v)
+                                } else if !v.is_null() {
+                                    prior[k] = v.clone();
+                                }
+                            }
+                        } else {
+                            all.push(entry.clone());
+                        }
+                    }
+                }
                 if let Some(items) = delta["tool_calls"].as_array() {
                     for item in items {
                         let i = item["index"]
                             .as_u64()
                             .context("missing tool stream index")?;
                         let call=calls.entry(i).or_insert_with(||json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
+                        for (k, value) in item.as_object().into_iter().flatten() {
+                            if !matches!(k.as_str(), "index" | "id" | "type" | "function") {
+                                call[k] = value.clone();
+                            }
+                        }
                         append(call, "id", &item["id"]);
                         for k in ["name", "arguments"] {
                             append(&mut call["function"], k, &item["function"][k]);
@@ -129,6 +185,9 @@ pub fn read(
                 }
                 Some("message_delta") => {
                     message["stop_reason"] = v["delta"]["stop_reason"].clone();
+                    if let Some(details) = v["delta"].get("stop_details") {
+                        message["stop_details"] = details.clone();
+                    }
                     if let Some(u) = v["usage"].as_object() {
                         for (k, val) in u {
                             message["usage"][k] = val.clone()

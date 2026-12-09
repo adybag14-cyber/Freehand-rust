@@ -50,7 +50,7 @@ fn metadata(text: &str) -> HashMap<String, String> {
     }
     map
 }
-pub fn skills(home: &Path, cwd: &Path, project: bool) -> Result<BTreeMap<String, Skill>> {
+pub fn skill_dirs(home: &Path, cwd: &Path, project: bool) -> Vec<PathBuf> {
     let mut dirs = vec![home.join("skills")];
     if project {
         for p in [root(cwd), cwd] {
@@ -62,6 +62,10 @@ pub fn skills(home: &Path, cwd: &Path, project: bool) -> Result<BTreeMap<String,
             }
         }
     }
+    dirs
+}
+pub fn skills(home: &Path, cwd: &Path, project: bool) -> Result<BTreeMap<String, Skill>> {
+    let dirs = skill_dirs(home, cwd, project);
     let mut result = BTreeMap::new();
     for dir in dirs {
         if dir.is_dir() {
@@ -98,12 +102,44 @@ pub fn skills(home: &Path, cwd: &Path, project: bool) -> Result<BTreeMap<String,
     Ok(result)
 }
 pub fn initial(home: &Path, cwd: &Path, project: bool) -> Result<String> {
+    let system = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        s => s,
+    };
+    let release = if cfg!(target_os = "macos") {
+        crate::diagnostics::command_text("sw_vers", &["-productVersion"])
+    } else {
+        crate::diagnostics::command_text("uname", &["-r"])
+    };
+    let machine = crate::diagnostics::command_text("uname", &["-m"])
+        .unwrap_or_else(|| std::env::consts::ARCH.into());
+    let shell = std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "bash".into()
+            } else {
+                "sh".into()
+            }
+        });
+    let os = release
+        .map(|v| format!("{system} {v}"))
+        .unwrap_or_else(|| system.into());
     let mut s = format!(
-        "<context>\n<environment>\ncwd: {}\nos: {} ({})\nshell: bash -lc\n</environment>\n",
+        "<context>\n<environment>\ncwd: {}\nos: {os} ({machine})\nshell: {shell} (commands run in bash -lc)\ndate: {}",
         shell::display_path(cwd),
-        std::env::consts::OS,
-        std::env::consts::ARCH
+        chrono::Local::now().format("%Y-%m-%d")
     );
+    if root(cwd).join(".git").exists() {
+        s.push_str(&format!(
+            "\ngit repository: {}",
+            shell::display_path(root(cwd))
+        ));
+    }
+    s.push_str("\n</environment>\n");
     let mut files = vec![("user_instructions", home.join("AGENTS.md"))];
     if project {
         let mut ancestors = cwd
@@ -142,21 +178,31 @@ pub fn initial(home: &Path, cwd: &Path, project: bool) -> Result<String> {
         })
         .collect();
     if !list.is_empty() {
-        s.push_str(&format!("<skills>\n{}\n</skills>\n", list.join("\n")));
+        s.push_str(&format!("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a file when your task matches its description.\n{}\n</skills>\n", list.join("\n")));
     }
+    if let Some(note) = mcp_note(home)? {
+        s.push_str(&note);
+        s.push('\n');
+    }
+    s.push_str("</context>\n\n");
+    Ok(s)
+}
+
+pub fn mcp_note(home: &Path) -> Result<Option<String>> {
     let cfg = settings::optional(&home.join("config.json"))?;
     let mut names = crate::mcp::scoped::names();
     if let Some(servers) = cfg["mcp_servers"].as_object() {
         names.extend(servers.keys().cloned());
     }
-    if !names.is_empty() {
-        names.sort();
-        names.dedup();
-        let names = names.join(", ");
-        let cmd = crate::shell::display_path(&std::env::current_exe()?);
-        let cmd = shell_words::quote(&cmd);
-        s.push_str(&format!("<mcp_servers>Available servers: {names}. Use {cmd} mcp tools NAME to list tools, then {cmd} mcp call NAME TOOL 'JSON arguments'.</mcp_servers>\n"));
+    if names.is_empty() {
+        return Ok(None);
     }
-    s.push_str("</context>\n\n");
-    Ok(s)
+    names.sort();
+    names.dedup();
+    let path = crate::shell::display_path(&std::env::current_exe()?);
+    let cmd = format!("{} mcp", shell_words::quote(&path));
+    Ok(Some(format!(
+        "<mcp_servers>\nMCP servers the person has set up, reached from bash: `{cmd} tools <server>` lists a server's tools, `{cmd} tools <server> <tool>` shows one with its input schema, and `{cmd} call <server> <tool> '<JSON arguments>'` calls it.\n- {}\n</mcp_servers>",
+        names.join("\n- ")
+    )))
 }

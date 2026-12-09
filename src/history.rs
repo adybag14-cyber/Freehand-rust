@@ -6,8 +6,14 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
 };
+pub mod journal;
 const NAME: &str = "history.jsonl";
 pub fn append(dir: &Path, values: &[Value]) -> Result<()> {
+    let first = length(dir) == 0;
+    write_history(dir, values)?;
+    journal::append(dir, values, first)
+}
+fn write_history(dir: &Path, values: &[Value]) -> Result<()> {
     if values.is_empty() {
         return Ok(());
     }
@@ -26,13 +32,22 @@ pub fn append(dir: &Path, values: &[Value]) -> Result<()> {
 }
 pub fn seed(dir: &Path, values: &[Value]) -> Result<()> {
     if !dir.join(NAME).try_exists()? {
-        append(dir, values)?
+        write_history(
+            dir,
+            &crate::presentation::journal(dir)?.unwrap_or_else(|| values.to_vec()),
+        )?
     }
     Ok(())
 }
 pub fn read(dir: &Path) -> Result<Vec<Value>> {
     if !dir.join(NAME).is_file() {
-        return session::items(settings::read(&dir.join("transcript.json"))?);
+        if let Some(rows) = crate::presentation::journal(dir)? {
+            return Ok(rows);
+        }
+        if dir.join("transcript.json").is_file() {
+            return session::items(settings::read(&dir.join("transcript.json"))?);
+        }
+        return Ok(vec![]);
     }
     let file = fs::File::open(dir.join(NAME))?;
     let mut items = vec![];
@@ -49,7 +64,14 @@ pub fn read(dir: &Path) -> Result<Vec<Value>> {
     Ok(items)
 }
 pub fn fork(from: &Path, to: &Path) -> Result<()> {
-    for name in [NAME, "prompt.md", "snapshot-excludes.json"] {
+    for name in [
+        NAME,
+        "prompt.md",
+        "task.md",
+        "snapshot-excludes.json",
+        "snapshots.json",
+        "messages.json",
+    ] {
         let src = from.join(name);
         if src.is_file() {
             fs::copy(src, to.join(name))?;
@@ -69,10 +91,37 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
             }
         }
     }
+    if from.join("snapshots.git/HEAD").is_file() {
+        let src = from.join("snapshots.git");
+        ensure!(
+            src.canonicalize()? == from.canonicalize()?.join("snapshots.git"),
+            "unexpected legacy snapshot location"
+        );
+        let out = std::process::Command::new("git")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["clone", "--bare", "--no-hardlinks", "--local", "--"])
+            .arg(src)
+            .arg(to.join("snapshots.git"))
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "could not copy the session's private Git checkpoints"
+        );
+    }
+    let rows = read(from)?;
+    if !to.join(NAME).is_file() {
+        write_history(to, &rows)?;
+    }
+    journal::append(to, &rows, true)?;
     Ok(())
 }
 pub fn length(dir: &Path) -> u64 {
     fs::metadata(dir.join(NAME)).map(|m| m.len()).unwrap_or(0)
+}
+pub fn rewrite(dir: &Path, rows: &[Value]) -> Result<()> {
+    let mut data = serde_json::to_vec(rows)?;
+    data.push(b'\n');
+    settings::write(&dir.join(NAME), &data)
 }
 pub fn truncate(dir: &Path, len: u64) -> Result<()> {
     if dir.join(NAME).is_file() {

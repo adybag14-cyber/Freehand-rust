@@ -183,12 +183,19 @@ pub fn run(
     timeout: u64,
     limit: usize,
     policy: &serde_json::Value,
+    mut display: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Output> {
     let logdir = session.join("log");
     fs::create_dir_all(&logdir)?;
     let log = logdir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
     let out = File::create(&log)?;
     let err = out.try_clone()?;
+    let mut monitor = if display.is_some() {
+        Some(File::open(&log)?)
+    } else {
+        None
+    };
+    let mut preview = Vec::new();
     let mut cmd = Command::new(bash());
     filter_environment(&mut cmd, policy)?;
     cmd.args(["-lc", command])
@@ -208,6 +215,27 @@ pub fn run(
         .context("launch Bash (on Windows install Git for Windows or set FREEHAND_BASH)")?;
     let start = Instant::now();
     let (code, status) = loop {
+        if let (Some(f), Some(callback)) = (&mut monitor, display.as_mut()) {
+            let bytes_left = 80_000usize.saturating_sub(preview.len());
+            if bytes_left > 0
+                && f.take(bytes_left as u64)
+                    .read_to_end(&mut preview)
+                    .is_ok_and(|n| n > 0)
+            {
+                let valid = match std::str::from_utf8(&preview) {
+                    Err(e) if e.error_len().is_none() => &preview[..e.valid_up_to()],
+                    _ => preview.as_slice(),
+                };
+                let text = String::from_utf8_lossy(valid)
+                    .chars()
+                    .take(20_000)
+                    .collect::<String>();
+                callback(&text);
+                if text.chars().count() >= 20_000 {
+                    monitor = None;
+                }
+            }
+        }
         if let Some(exit) = process.try_wait()? {
             let code = exit.code().unwrap_or(-1);
             break (

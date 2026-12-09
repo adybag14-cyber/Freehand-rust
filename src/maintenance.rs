@@ -17,9 +17,11 @@ fn children(dir: &Path) -> Result<Vec<PathBuf>> {
     if !meta.is_dir() || linked(&meta) {
         return Ok(vec![]);
     }
-    Ok(fs::read_dir(dir)?
+    let mut paths = fs::read_dir(dir)?
         .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<_>>()?)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
 }
 fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -49,93 +51,119 @@ fn cutoff(days: f64) -> Result<u64> {
 }
 pub fn gc(home: &Path, days: f64, dry: bool) -> Result<()> {
     let cutoff = cutoff(days)?;
-    let mut candidates = vec![];
     let mut known = HashSet::new();
+    let mut freed = 0;
+    let mut actions = 0;
+    let mut clean = |p: &Path, reason: &str| -> Result<()> {
+        let m = fs::symlink_metadata(p)?;
+        if linked(&m) {
+            return Ok(());
+        }
+        let bytes = crate::diagnostics::tree_bytes(p);
+        if !dry {
+            if m.is_dir() {
+                fs::remove_dir_all(p)?
+            } else {
+                fs::remove_file(p)?
+            }
+        }
+        freed += bytes;
+        actions += 1;
+        let label = p.strip_prefix(home)?.to_string_lossy().replace('\\', "/");
+        println!(
+            "  {} {label}{reason} ({})",
+            if dry { "would remove" } else { "removed" },
+            crate::diagnostics::size(bytes)
+        );
+        Ok(())
+    };
     for p in children(&home.join("trash"))? {
         let m = fs::symlink_metadata(&p)?;
         if linked(&m) {
             continue;
         }
-        let mark = p.join(".trashed-at");
-        if old(if mark.exists() { &mark } else { &p }, cutoff) {
-            candidates.push(p)
+        let marker = p.join(".trashed-at");
+        if old(if marker.is_file() { &marker } else { &p }, cutoff) {
+            clean(&p, "")?;
         } else {
-            known.insert(p.file_name().unwrap().to_owned());
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if let Some((head, suffix)) = name.rsplit_once('-')
+                && suffix.len() == 10
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+            {
+                known.insert(head.to_owned());
+            }
+            known.insert(name);
         }
     }
-    for p in children(&home.join("sessions"))? {
-        known.insert(p.file_name().unwrap().to_owned());
-        if linked(&fs::symlink_metadata(&p)?) {
+    let sessions = children(&home.join("sessions"))?;
+    for p in &sessions {
+        known.insert(p.file_name().unwrap().to_string_lossy().into_owned());
+    }
+    for p in children(&home.join("trace"))? {
+        if !known.contains(p.file_name().unwrap().to_string_lossy().as_ref()) {
+            clean(&p, " (orphaned)")?
+        }
+    }
+    for p in sessions {
+        if linked(&fs::symlink_metadata(&p)?) || !p.is_dir() {
             continue;
         }
-        if old(&p.join(".state/meta.json"), cutoff)
-            && let Ok(_guard) = settings::lock(&p, "session.lock", false)
-        {
-            for f in children(&p.join("log"))? {
-                let m = fs::symlink_metadata(&f)?;
-                if linked(&m) {
-                    continue;
-                }
-                if m.is_file()
-                    && f.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("bash-")
-                {
-                    if !dry {
-                        fs::remove_file(&f)?
-                    }
-                    println!(
-                        "{} {}",
-                        if dry { "Would remove" } else { "Removed" },
-                        f.display()
-                    );
-                }
+        let meta = p.join(".state/meta.json");
+        if !old(if meta.is_file() { &meta } else { &p }, cutoff) {
+            continue;
+        }
+        let Ok(_lock) = settings::lock(&p, "session.lock", false) else {
+            continue;
+        };
+        let Ok(_other) = settings::lock(&p.join(".state"), "session.lock", false) else {
+            continue;
+        };
+        if meta.is_file() && !old(&meta, cutoff) {
+            continue;
+        }
+        let log = p.join("log");
+        for f in children(&log)? {
+            let outputs = f.is_dir()
+                && f.file_name().is_some_and(|n| n == "outputs")
+                && !children(&f)?.is_empty();
+            let legacy = f.is_file()
+                && f.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("bash-"));
+            if outputs || legacy {
+                clean(&f, "")?
             }
         }
     }
-    for p in children(&home.join("trace"))? {
-        if !known.contains(p.file_name().unwrap()) {
-            candidates.push(p)
-        }
-    }
     for p in children(&home.join("snapshots"))? {
-        if !linked(&fs::symlink_metadata(&p)?)
-            && old(&p, cutoff)
+        if linked(&fs::symlink_metadata(&p)?) || !p.is_dir() {
+            continue;
+        }
+        if old(&p, cutoff)
             && let Ok(w) = fs::read_to_string(p.join("workdir"))
             && !Path::new(w.trim()).try_exists()?
         {
-            candidates.push(p)
+            clean(&p, " (missing workdir)")?;
         }
     }
     for p in children(home)? {
         if p.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("web.log.")
+            .is_some_and(|n| n.to_string_lossy().starts_with("web.log."))
             && p.is_file()
         {
-            candidates.push(p)
+            clean(&p, "")?
         }
     }
-    for p in candidates {
-        let m = fs::symlink_metadata(&p)?;
-        if linked(&m) {
-            continue;
-        }
-        if !dry {
-            if m.is_dir() {
-                fs::remove_dir_all(&p)?
-            } else {
-                fs::remove_file(&p)?
-            }
-        }
+    if actions == 0 {
+        println!("Nothing to clean (threshold: {days} days).");
+    } else {
         println!(
-            "{} {}",
-            if dry { "Would remove" } else { "Removed" },
-            p.display()
+            "{} {}.",
+            if dry { "Would free" } else { "Freed" },
+            crate::diagnostics::size(freed)
         );
     }
+
     Ok(())
 }
 
@@ -196,12 +224,13 @@ pub fn stats(home: &Path, days: f64, by_model: bool) -> Result<()> {
         let g = totals
             .entry(group("Freehand", cfg["model"].as_str().unwrap_or("?")))
             .or_default();
-        g.calls += num(&v["turn"]);
+        g.calls += v["model_calls"].as_u64().unwrap_or_else(|| num(&v["turn"]));
         g.input += num(&v["input_tokens"]);
         g.cache += num(&v["cached_tokens"]);
         g.output += num(&v["output_tokens"]);
         g.sessions.insert(e.dir);
         if let Some(cost) = v["cost_usd"].as_f64() {
+            g.unpriced |= v["cost_known"] == false;
             g.cost += cost
         } else {
             g.unpriced = true
@@ -274,18 +303,39 @@ pub fn stats(home: &Path, days: f64, by_model: bool) -> Result<()> {
             );
         })?;
     }
-    println!("Tool\tSessions\tCalls\tInput\tCached\tOutput\tEstimated USD");
-    for (name, g) in totals {
+    println!(
+        "Token use in the last {days} days (Freehand sessions; Codex and Claude Code from their local logs)"
+    );
+    let width = totals
+        .keys()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(8);
+    println!(
+        "{:width$}  sessions   calls     input  cached    output  est. cost at API prices",
+        ""
+    );
+    if totals.is_empty() {
+        println!("Nothing recorded in this period.")
+    }
+    let mut groups: Vec<_> = totals.into_iter().collect();
+    groups.sort_by_key(|(_, g)| std::cmp::Reverse(g.input));
+    for (name, g) in groups {
+        let cached = if g.input > 0 {
+            format!("{:.0}%", 100. * g.cache as f64 / g.input as f64)
+        } else {
+            "-".into()
+        };
         println!(
-            "{name}\t{}\t{}\t{}\t{}\t{}\t{:.4}{}",
+            "{name:width$}  {:>8}  {:>6}  {:>7.2}M  {cached:>6}  {:>7.3}M  ${:.2}{}",
             g.sessions.len(),
             g.calls,
-            g.input,
-            g.cache,
-            g.output,
+            g.input as f64 / 1e6,
+            g.output as f64 / 1e6,
             g.cost,
             if g.unpriced { " + unpriced" } else { "" }
-        )
+        );
     }
     Ok(())
 }

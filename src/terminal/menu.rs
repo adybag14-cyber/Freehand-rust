@@ -14,10 +14,14 @@ pub enum Select {
     Delete(usize),
     Cancel,
 }
-struct Screen;
+struct Screen(bool);
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = execute!(io::stderr(), Show, LeaveAlternateScreen);
+        if self.0 {
+            let _ = execute!(io::stderr(), Show, LeaveAlternateScreen);
+        } else {
+            let _ = execute!(io::stderr(), Show, MoveTo(0, 0), Clear(ClearType::All));
+        }
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -26,9 +30,12 @@ pub fn select(title: &str, rows: &[String], sessions: bool) -> Result<Select> {
         return Ok(Select::Cancel);
     }
     terminal::enable_raw_mode()?;
-    let _screen = Screen;
+    let _screen = Screen(!super::screen::active());
     let mut out = io::stderr();
-    execute!(out, EnterAlternateScreen, Hide)?;
+    if _screen.0 {
+        execute!(out, EnterAlternateScreen)?;
+    }
+    execute!(out, Hide)?;
     let mut at = 0usize;
     let mut filter = String::new();
     loop {
@@ -62,8 +69,15 @@ pub fn select(title: &str, rows: &[String], sessions: bool) -> Result<Select> {
             }
             queue!(
                 out,
-                Print(format!("  {text}")),
+                Print(format!("{} {text}", if i == at { "❯" } else { " " })),
                 SetAttribute(Attribute::Reset)
+            )?;
+        }
+        if !sessions {
+            queue!(
+                out,
+                MoveTo(0, height.saturating_sub(1)),
+                Print("↑↓ move · enter select · esc cancel")
             )?;
         }
         if sessions {

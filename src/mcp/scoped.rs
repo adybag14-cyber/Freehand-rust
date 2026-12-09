@@ -16,6 +16,19 @@ use std::{
     time::Duration,
 };
 const MAX: u64 = 16 * 1024 * 1024;
+fn reserved(marker: &Value) -> Result<BTreeSet<String>> {
+    if marker.is_array() {
+        return Ok(serde_json::from_value(marker.clone())?);
+    }
+    let names = marker["names"]
+        .as_array()
+        .context("invalid session MCP binding; reconnect the ACP client")?;
+    Ok(names
+        .iter()
+        .chain(marker["removed"].as_array().into_iter().flatten())
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect())
+}
 pub struct Broker {
     route: Value,
     stop: Arc<AtomicBool>,
@@ -43,7 +56,7 @@ fn headers(v: &Value) -> Result<Value> {
     }
     Ok(map.into())
 }
-fn validate(raw: &Value, cwd: &Path, global: &Value) -> Result<BTreeMap<String, Value>> {
+pub(crate) fn validate(raw: &Value, cwd: &Path, global: &Value) -> Result<BTreeMap<String, Value>> {
     let mut specs = BTreeMap::new();
     if raw.is_null() {
         return Ok(specs);
@@ -109,9 +122,7 @@ struct Slot {
     rpc: Mutex<Option<Rpc>>,
 }
 impl Broker {
-    pub fn start(home: &Path, dir: &Path, cwd: &Path, raw: &Value) -> Result<Self> {
-        let global = settings::optional(&home.join("config.json"))?;
-        let specs = validate(raw, cwd, &global["mcp_servers"])?;
+    pub fn start(dir: &Path, specs: BTreeMap<String, Value>) -> Result<Self> {
         let names: Vec<_> = specs.keys().cloned().collect();
         let slots: Arc<BTreeMap<_, _>> = Arc::new(
             specs
@@ -129,7 +140,7 @@ impl Broker {
         );
         let p = dir.join(".state/acp-mcp.json");
         let mut seen: BTreeSet<String> = if p.is_file() {
-            serde_json::from_value(settings::read(&p)?)?
+            reserved(&settings::read(&p)?)?
         } else {
             BTreeSet::new()
         };
@@ -141,7 +152,10 @@ impl Broker {
         let stop = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
         let route = json!({"port":port,"secret":secret,"names":names,"reserved":seen});
-        settings::save(&p, &seen)?;
+        settings::save(
+            &p,
+            &json!({"names":names,"removed":seen.iter().filter(|n|!names.contains(*n)).collect::<Vec<_>>(),"socket":""}),
+        )?;
         let stopped = Arc::clone(&stop);
         let epoch = Arc::clone(&generation);
         let t = thread::spawn(move || {
@@ -242,18 +256,20 @@ pub fn names() -> Vec<String> {
 }
 pub fn invoke(name: &str, request: Value, timeout: u64) -> Result<Option<Value>> {
     let route = environment()?;
-    let reserved = route["reserved"]
+    let is_reserved = route["reserved"]
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v == name));
-    if !reserved {
-        if let Some(dir) = std::env::var_os("FREEHAND_RUST_SESSION") {
+    if !is_reserved {
+        if let Some(dir) = std::env::var_os("FREEHAND_RUST_SESSION")
+            .or_else(|| std::env::var_os("FREEHAND_SESSION"))
+        {
             let p = PathBuf::from(dir).join(".state/acp-mcp.json");
-            if p.is_file()
-                && settings::read(&p)?
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|n| n == name))
-            {
-                bail!("session MCP binding has expired")
+            if p.is_file() && reserved(&settings::read(&p)?)?.contains(name) {
+                return Err(crate::CommandExit(
+                    1,
+                    "Session MCP binding expired; reconnect the ACP client.".into(),
+                )
+                .into());
             }
         }
         return Ok(None);

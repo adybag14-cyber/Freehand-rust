@@ -6,7 +6,10 @@ fn trace_verifies_and_rebuilds_the_wire_request() {
     s.config("openai-responses", &mock.base);
     let out = json_lines(&success(s.run(&["-p", "record this", "--json"])));
     let id = out[0]["id"].as_str().unwrap();
-    assert!(success(s.run(&["trace", id, "--verify"])).contains("Verified 1"));
+    assert!(
+        success(s.run(&["trace", id, "--verify"]))
+            .contains("1 of 1 requests rebuild exactly as sent")
+    );
     let original = mock.finish().remove(0).1;
     let rebuilt: Value =
         serde_json::from_str(&success(s.run(&["trace", id, "--request", "1"]))).unwrap();

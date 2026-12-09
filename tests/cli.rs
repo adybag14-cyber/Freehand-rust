@@ -11,6 +11,8 @@ use std::{
 use tempfile::TempDir;
 #[path = "cli/features.rs"]
 mod features;
+#[path = "cli/parity.rs"]
+mod parity;
 #[path = "cli/protocols.rs"]
 mod protocols;
 #[path = "cli/surface.rs"]
@@ -395,7 +397,13 @@ fn invalid_settings_are_preserved() {
 #[test]
 fn doctor_finds_real_bash() {
     let s = Sandbox::new();
-    assert!(success(s.run(&["doctor"])).contains("bash"));
+    let out = s
+        .cmd()
+        .env("OPENAI_API_KEY", "fixture")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(success(out).to_lowercase().contains("bash"));
     assert!(Path::new(env!("CARGO_BIN_EXE_freehand")).is_file());
 }
 
@@ -437,7 +445,7 @@ fn http_mcp_tools_pagination_and_call() {
     assert_eq!(seen[3].1["params"]["cursor"], "page2");
     assert_eq!(seen[6].1["params"]["arguments"]["text"], "hello");
     success(s.run(&["mcp", "remove", "fixture"]));
-    assert!(success(s.run(&["mcp"])).is_empty());
+    assert!(success(s.run(&["mcp"])).starts_with("No MCP servers."));
 }
 #[test]
 fn stdio_mcp_round_trip() {

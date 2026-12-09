@@ -20,7 +20,7 @@ pub fn sync(home: &Path, url: Option<&str>) -> Result<usize> {
     let _guard = settings::lock(home, "config.lock", true)?;
     let path = home.join("models.json");
     let mut cache = settings::optional(&path)?;
-    let mut count = 0;
+    let mut names = std::collections::BTreeSet::new();
     for p in raw
         .as_object()
         .context("expected a model catalog object")?
@@ -52,6 +52,7 @@ pub fn sync(home: &Path, url: Option<&str>) -> Result<usize> {
                 info["pricing"] = json!({"input":i/1e6,"output":o/1e6,"cached_input":cost["cache_read"].as_f64().unwrap_or(0.)/1e6,"cache_write":cost["cache_write"].as_f64().unwrap_or(i)/1e6});
             }
             for key in [name.as_str(), name.rsplit('/').next().unwrap()] {
+                names.insert(key.to_owned());
                 let entry = &mut cache["models"][key];
                 if !entry.is_object() {
                     *entry = json!({})
@@ -61,9 +62,8 @@ pub fn sync(home: &Path, url: Option<&str>) -> Result<usize> {
                     .unwrap()
                     .extend(info.as_object().unwrap().clone());
             }
-            count += 1;
         }
     }
     settings::save(&path, &cache)?;
-    Ok(count)
+    Ok(names.len())
 }

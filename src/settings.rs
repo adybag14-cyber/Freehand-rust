@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -161,7 +161,17 @@ impl Config {
 pub fn home() -> Result<PathBuf> {
     let path = std::env::var_os("FREEHAND_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|p| p.join(".freehand-rust")))
+        .or_else(|| {
+            std::env::home_dir().map(|p| {
+                let upstream = p.join(".freehand");
+                let legacy = p.join(".freehand-rust");
+                if !upstream.exists() && legacy.is_dir() {
+                    legacy
+                } else {
+                    upstream
+                }
+            })
+        })
         .context("cannot locate home directory")?;
     Ok(std::path::absolute(path)?)
 }
@@ -196,6 +206,14 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     data.push(b'\n');
     write(path, &data)
 }
+#[derive(Debug)]
+pub struct Busy(pub PathBuf);
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is busy", self.0.display())
+    }
+}
+impl std::error::Error for Busy {}
 pub fn lock(dir: &Path, name: &str, wait: bool) -> Result<fs::File> {
     fs::create_dir_all(dir)?;
     let file = fs::OpenOptions::new()
@@ -206,8 +224,11 @@ pub fn lock(dir: &Path, name: &str, wait: bool) -> Result<fs::File> {
         .open(dir.join(name))?;
     if wait {
         fs2::FileExt::lock_exclusive(&file)?;
-    } else if fs2::FileExt::try_lock_exclusive(&file).is_err() {
-        bail!("{} is busy", dir.display());
+    } else if let Err(e) = fs2::FileExt::try_lock_exclusive(&file) {
+        if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33) {
+            return Err(Busy(dir.into()).into());
+        }
+        return Err(e.into());
     }
     Ok(file)
 }

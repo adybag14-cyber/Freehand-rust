@@ -15,12 +15,21 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub struct Run<'a> {
+    pub editor: bool,
     pub live: Option<&'a crate::live::Input>,
     pub home: &'a Path,
     pub allowed: &'a [String],
     pub interactive: bool,
     pub json: bool,
 }
+#[derive(Debug)]
+pub struct Stop(pub &'static str, pub String);
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for Stop {}
 impl Run<'_> {
     pub fn event(&self, v: Value) {
         if let Some(live) = self.live {
@@ -135,6 +144,7 @@ impl Run<'_> {
             return Ok(format!("Command blocked by pre_bash hook: {reason}"));
         }
         let start = std::time::Instant::now();
+        let mut display = |text: &str| self.event(json!({"type":"tool_output","output":text}));
         let result = shell::run(
             cmd,
             &s.cwd,
@@ -142,6 +152,11 @@ impl Run<'_> {
             seconds,
             s.config.tool_output_max_chars,
             &s.config.shell_environment_policy,
+            if self.editor {
+                Some(&mut display)
+            } else {
+                None
+            },
         );
         let code = result.as_ref().map(|v| v.code).unwrap_or(-1);
         crate::hooks::event(
@@ -182,10 +197,24 @@ impl Run<'_> {
         }
         let first = s.items.is_empty();
         let text = if first {
-            context::initial(self.home, &s.cwd, s.trusted)? + task
+            context::initial(self.home, &s.cwd, s.trusted)?
+                + task
+                + if self.interactive || self.editor {
+                    ""
+                } else {
+                    "\n"
+                }
+        } else if self.editor && std::env::var_os("FREEHAND_ACP_REFRESH").is_some() {
+            format!(
+                "<context>\nMCP connections have been refreshed for this session. The current server list replaces the earlier list.\n{}\n</context>\n\n{task}",
+                context::mcp_note(self.home)?.unwrap_or("No MCP servers.".into())
+            )
         } else {
             task.to_owned()
         };
+        if first && !self.interactive && !self.editor {
+            settings::write(&s.dir.join("task.md"), text.as_bytes())?;
+        }
         let mut user = s.config.provider.message(&text, false);
         content.append_images(s.config.provider, &mut user);
         if let Some(good) = &mut s.last_good {
@@ -198,6 +227,7 @@ impl Run<'_> {
         let http = provider::client(&s.config)?;
         let cfg = s.config.clone();
         let endpoint = Endpoint {
+            ends: Default::default(),
             live: self.live,
             home: self.home,
             config: &cfg,
@@ -210,8 +240,12 @@ impl Run<'_> {
                 &shell::display_path(&s.dir.join("transcript.json")),
             )
             .replace("{image_part}", cfg.provider.image_part());
-        let progress = cfg.progress_updates.unwrap_or(self.interactive);
-        if self.interactive {
+        let progress = cfg
+            .progress_updates
+            .unwrap_or(self.interactive || self.editor);
+        if (self.interactive || self.editor)
+            && !prompt.contains(crate::compaction::note("interactive"))
+        {
             prompt.push_str(crate::compaction::note("interactive"));
         }
         if progress {
@@ -234,21 +268,26 @@ impl Run<'_> {
                     s.persist()?;
                 }
             }
-            ensure!(
-                cfg.max_turns == 0 || s.meter.turn - start < cfg.max_turns,
-                "max_turns={} reached",
-                cfg.max_turns
-            );
-            if let Some(limit) = cfg.max_cost_usd {
-                ensure!(
-                    s.meter
-                        .cost_usd
-                        .context("a cost limit requires known pricing")?
-                        < limit,
-                    "max_cost_usd reached"
+            if cfg.max_turns > 0 && s.meter.turn - start >= cfg.max_turns {
+                return Err(Stop(
+                    "stopped_max_turns",
+                    format!("max_turns={} reached", cfg.max_turns),
+                )
+                .into());
+            }
+            if let Some(limit) = cfg.max_cost_usd
+                && s.meter
+                    .cost_usd
+                    .context("a cost limit requires known pricing")?
+                    >= limit
+            {
+                return Err(
+                    Stop("stopped_max_cost", format!("max_cost_usd={limit} reached")).into(),
                 );
             }
-            s.edit(&mut |v| self.event(v))?;
+            if let Some(note) = s.adopt_edit("before the call", 0, &mut |v| self.event(v))? {
+                provider::append_note(&mut s.items, &cfg, &note);
+            }
             if !overflow {
                 crate::compaction::compact(s, &endpoint, false, |v| self.event(v))?;
             }
@@ -327,12 +366,17 @@ impl Run<'_> {
                 since = std::time::Instant::now();
             }
             s.meter.account(&cfg, &reply.usage);
+            if let Some(reason) = reply.refusal {
+                s.persist()?;
+                return Err(Stop("stopped_refusal", reason).into());
+            }
             let has_calls = !reply.calls.is_empty();
             let mut tail = reply.items;
             if has_calls {
                 settings::save(&recovery, &json!({"turn":s.meter.turn}))?;
                 let mut outputs = Vec::new();
                 for call in reply.calls {
+                    s.meter.tool_calls += 1;
                     self.event(json!({"type":"tool_start","name":call.name,"args":call.args}));
                     let output = self.execute(s, &call)?;
                     self.event(json!({"type":"tool_end","name":call.name,"result":output}));
@@ -341,7 +385,9 @@ impl Run<'_> {
                 tail.extend(cfg.provider.results(&outputs));
             }
             let done = !reply.incomplete && !has_calls && !reply.text.trim().is_empty();
-            s.edit(&mut |v| self.event(v))?;
+            if let Some(note) = s.adopt_edit("mid-turn", tail.len(), &mut |v| self.event(v))? {
+                provider::append_note(&mut tail, &cfg, &note);
+            }
             if !done && !has_calls && !reply.incomplete {
                 empty += 1;
                 s.persist()?;
@@ -358,7 +404,7 @@ impl Run<'_> {
                 tail.push(cfg.provider.message("[harness] the response reached its output limit. Continue from where it ended.",true));
             }
             if cfg.status_line {
-                tail.push(cfg.provider.message(&s.meter.line(), true));
+                provider::append_note(&mut tail, &cfg, &s.meter.status_line(cfg.context_window));
             }
             if let Some(good) = &mut s.last_good {
                 good.extend(tail.iter().cloned());

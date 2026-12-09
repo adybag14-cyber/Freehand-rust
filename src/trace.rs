@@ -1,4 +1,6 @@
-use crate::{auth, session, settings};
+use crate::{session, settings};
+pub mod format;
+mod shared;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -9,15 +11,6 @@ use std::{
 
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
-}
-fn blob(dir: &Path, v: &Value) -> Result<String> {
-    let bytes = serde_json::to_vec(v)?;
-    let hash = digest(&bytes);
-    let path = dir.join("blobs").join(&hash);
-    if !path.try_exists()? {
-        settings::write(&path, &bytes)?
-    }
-    Ok(hash)
 }
 fn load_blob(dir: &Path, h: &Value) -> Result<Value> {
     let h = h.as_str().context("missing trace hash")?;
@@ -55,33 +48,15 @@ impl Attempt {
         }
         let dir = home.join("trace").join(id);
         let guard = settings::lock(&dir, "trace.lock", true)?;
-        let number = numbers(&dir)?.last().copied().unwrap_or_default() + 1;
-        let mut frame = body.clone();
-        let key = if frame.get("input").is_some() {
-            "input"
-        } else {
-            "messages"
-        };
-        let list = std::mem::take(frame.get_mut(key).context("missing request items")?);
-        let hashes = list
-            .as_array()
-            .context("invalid request items")?
-            .iter()
-            .map(|v| blob(&dir, v))
-            .collect::<Result<Vec<_>>>()?;
-        let bytes = serde_json::to_vec(body)?;
-        settings::save(
-            &dir.join(format!("{number}.request.json")),
-            &json!({"ts":auth::now(),"key":key,"items":hashes,"frame":blob(&dir,&frame)?,"sha":digest(&bytes),"bytes":bytes.len()}),
-        )?;
+        let min_next = numbers(&dir)?.last().copied().unwrap_or(0) + 1;
+        let meta = settings::optional(&home.join("sessions").join(id).join(".state/meta.json"))?;
+        let number = shared::begin(&dir, body, meta["turn"].as_u64().unwrap_or(0) + 1, min_next)?;
         drop(guard);
         Ok(Some(Self { dir, number }))
     }
     pub fn finish(&self, outcome: Value) -> Result<()> {
-        settings::save(
-            &self.dir.join(format!("{}.response.json", self.number)),
-            &outcome,
-        )
+        let _lock = settings::lock(&self.dir, "trace.lock", true)?;
+        shared::finish(&self.dir, self.number, outcome)
     }
 }
 fn rebuild(dir: &Path, n: u64) -> Result<Value> {
@@ -113,34 +88,151 @@ pub fn show(
         None => session::entries(home)?
             .into_iter()
             .find(|e| e.cwd == cwd)
-            .context("no session in this directory")?,
+            .ok_or_else(|| {
+                crate::CommandExit(1, "No session here yet (pass a session ID).".into())
+            })?,
     };
     let dir = home.join("trace").join(&entry.id);
-    let ns = numbers(&dir)?;
-    if let Some(n) = request {
-        let body = rebuild(&dir, n)?;
-        if let Some(p) = output {
-            settings::save(&std::path::absolute(p)?, &body)?
+    let reader = shared::Reader::open(&dir)?;
+    let mut ns = numbers(&dir)?;
+    ns.extend(reader.requests.keys().copied());
+    ns.sort();
+    ns.dedup();
+    if ns.is_empty() {
+        return Err(crate::CommandExit(
+            1,
+            format!(
+                "{} has no call trace: sessions record one from this version of Freehand on.",
+                entry.id
+            ),
+        )
+        .into());
+    }
+    let body = |n| {
+        if reader.requests.contains_key(&n) {
+            reader.body(n)
         } else {
-            println!("{}", serde_json::to_string_pretty(&body)?)
+            rebuild(&dir, n)
+        }
+    };
+    let valid = |n, v: &Value| !reader.requests.contains_key(&n) || reader.valid(n, v);
+    if let Some(n) = request {
+        if !ns.contains(&n) {
+            return Err(crate::CommandExit(
+                1,
+                format!(
+                    "No request {n}; this session has 1 to {}.",
+                    ns.last().unwrap()
+                ),
+            )
+            .into());
+        }
+        let v = body(n)?;
+        let text = crate::mcp::output::pretty(&v)? + "\n";
+        if let Some(p) = output {
+            settings::write(&std::path::absolute(p)?, text.as_bytes())?;
+            println!(
+                "Request {n} written to {}{}",
+                p.display(),
+                if valid(n, &v) {
+                    ""
+                } else {
+                    " (it does NOT match the recorded hash)"
+                }
+            );
+        } else {
+            print!("{text}")
+        }
+    } else if verify {
+        let bad: Vec<_> = ns
+            .iter()
+            .filter(|n| !body(**n).is_ok_and(|v| valid(**n, &v)))
+            .map(ToString::to_string)
+            .collect();
+        println!(
+            "{} of {} requests rebuild exactly as sent{}",
+            ns.len() - bad.len(),
+            ns.len(),
+            if bad.is_empty() {
+                String::new()
+            } else {
+                format!("; these do not: {}", bad.join(", "))
+            }
+        );
+        if !bad.is_empty() {
+            return Err(crate::CommandExit(1, String::new()).into());
         }
     } else {
-        ensure!(output.is_none(), "-o requires --request");
-        for n in &ns {
-            let v = settings::read(&dir.join(format!("{n}.request.json")))?;
-            if verify {
-                rebuild(&dir, *n)?;
+        let failed = reader
+            .outcomes
+            .values()
+            .flatten()
+            .filter(|v| v["ok"] == false)
+            .count();
+        let size: u64 = fs::read_dir(&dir)?
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        println!(
+            "{} · {} requests ({failed} failed) · {} context edits · trace {:.1} MB",
+            entry.id,
+            ns.len(),
+            reader.edits.len(),
+            size as f64 / 1e6
+        );
+        println!(
+            "{:>4}  {:>4}  {:>5}  {:>4}  outcome",
+            "#", "turn", "items", "new"
+        );
+        for n in ns {
+            if let Some(rec) = reader.requests.get(&n) {
+                let o = reader.outcomes.get(&n).and_then(|v| v.last());
+                let what = match o {
+                    Some(v) if v["ok"] == true => format!(
+                        "ok · {} in, {} out",
+                        crate::presentation::number(
+                            v["usage"]["input_tokens"].as_u64().unwrap_or(0)
+                        ),
+                        crate::presentation::number(
+                            v["usage"]["output_tokens"].as_u64().unwrap_or(0)
+                        )
+                    ),
+                    Some(v) => format!(
+                        "failed: {}",
+                        v["status"]
+                            .as_u64()
+                            .map(|v| v.to_string())
+                            .or_else(|| v["error_type"].as_str().map(str::to_owned))
+                            .unwrap_or("no answer".into())
+                    ),
+                    None => "no outcome (cut short)".into(),
+                };
+                println!(
+                    "{n:>4}  {:>4}  {:>5}  {:>4}  {what}",
+                    rec["turn"].as_u64().unwrap_or(0),
+                    rec["items"].as_u64().unwrap_or(0),
+                    rec["add"].as_array().map(Vec::len).unwrap_or(0)
+                );
+            } else {
+                println!("{n:>4}  legacy Rust request");
             }
-            let outcome = settings::optional(&dir.join(format!("{n}.response.json")))?;
-            println!(
-                "{n}\t{} bytes\t{}",
-                v["bytes"],
-                outcome["status"].as_str().unwrap_or("interrupted")
-            );
         }
-        if verify {
-            println!("Verified {} request hashes", ns.len())
-        }
+        println!(
+            "freehand trace ID --request N prints a request exactly as sent; --verify checks them all."
+        );
     }
     Ok(())
+}
+
+pub fn edit(session_dir: &Path, turn: u64, when: &str, old: &[Value], new: &[Value]) -> Result<()> {
+    let home = session_dir
+        .parent()
+        .and_then(Path::parent)
+        .context("invalid session directory")?;
+    let dir = home
+        .join("trace")
+        .join(session_dir.file_name().context("invalid session ID")?);
+    let _lock = settings::lock(&dir, "trace.lock", true)?;
+    shared::record_edit(&dir, turn, when, old, new)
 }

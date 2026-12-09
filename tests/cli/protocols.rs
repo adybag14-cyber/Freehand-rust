@@ -112,7 +112,7 @@ fn persistent_server_keeps_state_and_releases_it_on_removal() {
     } else {
         "bash".into()
     };
-    let script = r#"read -r line; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'; read -r notice; id=1; while read -r request; do id=$((id+1)); echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"count\":$id}}"; done"#;
+    let script = r#"read -r line; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'; read -r notice; id=1; while read -r request; do id=$((id+1)); echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"structuredContent\":{\"count\":$id}}}"; done"#;
     success(s.run(&[
         "mcp",
         "add",

@@ -104,7 +104,13 @@ impl Login {
     }
     pub fn run(&self, home: &Path) -> Result<()> {
         if let Some(key) = &self.key_env {
-            return auth::key(home, key, false);
+            auth::key(home, key, false)?;
+            println!(
+                "Saved in {} (only your account can read it). It is used when {key} is not set in the environment.",
+                home.join("auth.json").display()
+            );
+            println!("Name it in the settings that use it: \"api_key_env\": \"{key}\".");
+            return Ok(());
         }
         if self.service == "chatgpt" {
             auth::login(home, self.port, self.no_browser, self.new_account)?;
@@ -147,6 +153,10 @@ impl Login {
                 .filter_map(|v| v["api_key_env"].as_str())
                 .any(|k| std::env::var_os(k).is_some());
         auth::key(home, key, false)?;
+        println!(
+            "Saved in {} (only your account can read it). It is used when {key} is not set in the environment.",
+            home.join("auth.json").display()
+        );
         if self.default || !other {
             set_default(home, preset)?
         }
@@ -176,7 +186,7 @@ pub fn set_default(home: &Path, preset: Value) -> Result<()> {
 }
 pub fn logout(home: &Path, service: &str, key: Option<&str>) -> Result<()> {
     if let Some(k) = key {
-        return auth::key(home, k, true);
+        return remove_key(home, k, k);
     }
     if service == "copilot" {
         let info = crate::copilot::invoke(home, json!({"op":"logout"}), |_| {})?;
@@ -188,5 +198,17 @@ pub fn logout(home: &Path, service: &str, key: Option<&str>) -> Result<()> {
     let k = SERVICES[service]["api_key_env"]
         .as_str()
         .context("unknown key service")?;
-    auth::key(home, k, true)
+    remove_key(
+        home,
+        k,
+        SERVICES[service]["label"].as_str().unwrap_or(service),
+    )
+}
+fn remove_key(home: &Path, key: &str, label: &str) -> Result<()> {
+    if auth::key(home, key, true)? {
+        println!("Removed the saved {label} API key.");
+    } else {
+        println!("No {label} API key is saved.");
+    }
+    Ok(())
 }

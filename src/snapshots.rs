@@ -12,9 +12,32 @@ use std::{
     process::Command,
 };
 
+mod git_store;
 const LIMIT: u64 = 1 << 20;
+const GITLINK: u32 = 0o160000;
 #[cfg(test)]
 mod tests;
+pub struct Backup {
+    files: Vec<(String, Option<Version>, Option<Version>)>,
+}
+impl Backup {
+    pub fn names(&self) -> String {
+        self.files
+            .iter()
+            .take(10)
+            .map(|x| x.0.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+#[derive(Debug)]
+pub struct Conflict(Vec<String>);
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "undo conflict: {}", self.0.join(", "))
+    }
+}
+impl std::error::Error for Conflict {}
 type Tree = BTreeMap<String, Version>;
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct Version {
@@ -75,6 +98,14 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     }
     Ok(())
 }
+fn nested_repository(path: &Path) -> bool {
+    fs::symlink_metadata(path.join(".git")).is_ok()
+}
+fn protect_nested(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Cannot restore files: nested Git repository at {name}. The checkpoint does not contain its files or history. No files were changed; checkpoints were kept."
+    )
+}
 fn snapshot(s: &Session) -> Result<Tree> {
     let store = store(s)?;
     // Walks operate on regular files only and never enter the state directory or a linked directory.
@@ -92,7 +123,9 @@ fn snapshot(s: &Session) -> Result<Tree> {
         .follow_links(false)
         .require_git(false)
         .filter_entry(move |e| {
-            !e.path().starts_with(&home)
+            !(e.depth() > 1 && e.path().parent().is_some_and(nested_repository))
+                && !e.path().starts_with(&home)
+                && !e.file_name().to_string_lossy().ends_with(".pyc")
                 && !matches!(
                     e.file_name().to_str(),
                     Some(
@@ -106,12 +139,30 @@ fn snapshot(s: &Session) -> Result<Tree> {
                             | ".ruff_cache"
                             | ".tox"
                             | ".DS_Store"
-                            | "target"
                     )
                 )
         });
     for entry in builder.build() {
         let e = entry?;
+        if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && nested_repository(e.path())
+        {
+            if let Some(oid) = git_store::nested_head(e.path())? {
+                let name = e
+                    .path()
+                    .strip_prefix(&s.cwd)?
+                    .to_str()
+                    .context("invalid repository path")?;
+                tree.insert(
+                    name.into(),
+                    Version {
+                        hash: oid,
+                        mode: GITLINK,
+                        link: None,
+                    },
+                );
+            }
+            continue;
+        }
         if !e.file_type().is_some_and(|t| t.is_file() || t.is_symlink()) {
             continue;
         }
@@ -170,39 +221,53 @@ fn snapshot(s: &Session) -> Result<Tree> {
 }
 fn entries(s: &Session) -> Result<Vec<PathBuf>> {
     let dir = s.dir.join("snapshots");
-    if !dir.is_dir() {
-        return Ok(vec![]);
+    let mut files = Vec::new();
+    if dir.is_dir() {
+        for e in fs::read_dir(dir)? {
+            let p = e?.path();
+            if p.extension().is_some_and(|v| v == "json")
+                && p.file_name()
+                    .is_some_and(|s| !s.to_string_lossy().starts_with("git-"))
+            {
+                files.push(p)
+            }
+        }
     }
-    let mut files = fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    files.retain(|p| p.extension().is_some_and(|e| e == "json"));
     files.sort();
+    files.extend(git_store::entries(s)?);
     Ok(files)
 }
-pub fn start(s: &Session) -> Result<Option<PathBuf>> {
-    if std::env::home_dir().as_deref() == Some(s.cwd.as_path()) {
+pub fn start(s: &Session, label: &str) -> Result<Option<PathBuf>> {
+    if std::env::home_dir().as_deref() == Some(s.cwd.as_path()) || s.cwd.parent().is_none() {
         return Ok(None);
     }
     let store = store(s)?;
     settings::write(&store.join("workdir"), s.cwd.to_string_lossy().as_bytes())?;
-    let n = entries(s)?.len() + 1;
-    let p = s.dir.join("snapshots").join(format!("{n:09}.json"));
+    let before = snapshot(s)?;
+    let sha = git_store::commit(s, &before, &format!("before: {label}"))?;
+    let p = s
+        .dir
+        .join("snapshots")
+        .join(format!("git-{}.json", uuid::Uuid::new_v4()));
     settings::save(
         &p,
         &Checkpoint {
             history_bytes: Some(crate::history::length(&s.dir)),
-            before: snapshot(s)?,
+            before,
             after: None,
             transcript: s.items.clone(),
         },
     )?;
+    git_store::add(s, &p, &sha, label)?;
     Ok(Some(p))
 }
 pub fn finish(s: &Session, path: &Path) -> Result<()> {
-    let mut cp: Checkpoint = serde_json::from_value(settings::read(path)?)?;
-    cp.after = Some(snapshot(s)?);
-    settings::save(path, &cp)
+    let mut cp = git_store::load(s, path)?;
+    let after = snapshot(s)?;
+    let sha = git_store::commit(s, &after, "after turn")?;
+    cp.after = Some(after);
+    settings::save(path, &cp)?;
+    git_store::end(s, path, &sha)
 }
 fn changed(before: &Tree, after: &Tree) -> BTreeSet<String> {
     before
@@ -222,6 +287,9 @@ fn check_path(cwd: &Path, name: &str) -> Result<PathBuf> {
     let mut p = cwd.to_owned();
     for c in name.components() {
         p.push(c);
+        if p.is_dir() && nested_repository(&p) {
+            return Err(protect_nested(&p.strip_prefix(cwd)?.to_string_lossy()));
+        }
         if let Ok(m) = fs::symlink_metadata(&p) {
             if p == cwd.join(name) && m.file_type().is_symlink() {
                 continue;
@@ -242,6 +310,9 @@ fn check_path(cwd: &Path, name: &str) -> Result<PathBuf> {
 }
 fn bytes(s: &Session, v: Option<&Version>) -> Result<Vec<u8>> {
     let Some(v) = v else { return Ok(vec![]) };
+    if v.mode == GITLINK {
+        return Ok(format!("Subproject commit {}\n", v.hash).into_bytes());
+    }
     ensure!(
         v.hash.len() == 64 && v.hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid snapshot hash"
@@ -261,7 +332,7 @@ pub fn diff(s: &Session, arg: &str) -> Result<String> {
         files.last()
     }
     .context("no snapshots for this session")?;
-    let cp: Checkpoint = serde_json::from_value(settings::read(cp)?)?;
+    let cp = git_store::load(s, cp)?;
     let now = snapshot(s)?;
     let mut result = String::new();
     let detail = !arg.is_empty() && arg != "all";
@@ -300,12 +371,17 @@ pub fn diff(s: &Session, arg: &str) -> Result<String> {
 pub fn undo(s: &mut Session) -> Result<usize> {
     let files = entries(s)?;
     let latest = files.last().context("no snapshot to undo")?;
-    rewind(s, latest, true, true)
+    rewind(s, latest, true, false)
 }
 pub fn choices(s: &Session) -> Result<Vec<(PathBuf, String)>> {
     let mut rows = vec![];
     for (i, p) in entries(s)?.into_iter().enumerate() {
-        let cp: Checkpoint = serde_json::from_value(settings::read(&p)?)?;
+        if p.extension().is_some_and(|v| v == "ref") {
+            let row = settings::read(&p)?;
+            rows.push((p, row["label"].as_str().unwrap_or("Turn").into()));
+            continue;
+        }
+        let cp = git_store::load(s, &p)?;
         let next = if let Some(offset) = cp.history_bytes {
             use std::io::{BufRead, BufReader, Seek, SeekFrom};
             fs::File::open(s.dir.join("history.jsonl"))
@@ -331,12 +407,33 @@ pub fn rewind(
     restore_files: bool,
     restore_history: bool,
 ) -> Result<usize> {
+    restore_range(s, selected, restore_files, restore_history, false)
+}
+pub fn overwrite(
+    s: &mut Session,
+    selected: Option<&Path>,
+    files: bool,
+    history: bool,
+) -> Result<usize> {
+    let latest = entries(s)?;
+    let path = selected
+        .or_else(|| latest.last().map(PathBuf::as_path))
+        .context("no snapshot to undo")?;
+    restore_range(s, path, files, history, true)
+}
+fn restore_range(
+    s: &mut Session,
+    selected: &Path,
+    restore_files: bool,
+    restore_history: bool,
+    force: bool,
+) -> Result<usize> {
     let files = entries(s)?;
     let index = files
         .iter()
         .position(|p| p == selected)
         .context("snapshot no longer exists")?;
-    let cp: Checkpoint = serde_json::from_value(settings::read(selected)?)?;
+    let cp = git_store::load(s, selected)?;
     let now = if restore_files {
         snapshot(s)?
     } else {
@@ -352,7 +449,7 @@ pub fn rewind(
     let mut conflicts = BTreeSet::new();
     if restore_files {
         for checkpoint in files[index..].iter().rev() {
-            let turn: Checkpoint = serde_json::from_value(settings::read(checkpoint)?)?;
+            let turn = git_store::load(s, checkpoint)?;
             let after = turn
                 .after
                 .as_ref()
@@ -364,6 +461,13 @@ pub fn rewind(
                 let before = turn.before.get(&name);
                 let after = after.get(&name);
                 let current = restored.get(&name);
+                if [before, after, current]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v.mode == GITLINK)
+                {
+                    return Err(protect_nested(&name));
+                }
                 if current == before {
                     continue;
                 }
@@ -392,12 +496,16 @@ pub fn rewind(
                                 mode: if a.mode == b.mode { c.mode } else { b.mode },
                             });
                         } else {
-                            conflicts.insert(name);
-                            continue;
+                            conflicts.insert(name.clone());
+                            if !force {
+                                continue;
+                            }
                         }
                     } else {
-                        conflicts.insert(name);
-                        continue;
+                        conflicts.insert(name.clone());
+                        if !force {
+                            continue;
+                        }
                     }
                 }
                 if let Some(version) = desired {
@@ -412,8 +520,7 @@ pub fn rewind(
     for name in changed(&now, &restored) {
         let path = check_path(&s.cwd, &name)?;
         if !now.contains_key(&name) && path.try_exists()? {
-            conflicts.insert(name);
-            continue;
+            anyhow::bail!("cannot replace an untracked filesystem entry: {name}");
         }
         let orig = now.get(&name).cloned();
         let dest = restored.get(&name);
@@ -422,12 +529,9 @@ pub fn rewind(
         }
         updates.push((path, dest.cloned(), orig));
     }
-    let conflicts = conflicts.into_iter().collect::<Vec<_>>();
-    ensure!(
-        conflicts.is_empty(),
-        "undo conflict: {}",
-        conflicts.join(", ")
-    );
+    if !conflicts.is_empty() && !force {
+        return Err(Conflict(conflicts.into_iter().collect()).into());
+    }
     let mut applied = Vec::new();
     for (path, dest, original) in &updates {
         let result = restore(s, path, dest.as_ref());
@@ -441,15 +545,28 @@ pub fn rewind(
         applied.push((path.as_path(), original.as_ref()));
     }
     if restore_history {
-        if let Some(len) = cp.history_bytes {
-            crate::history::truncate(&s.dir, len)?;
-        }
+        git_store::rewind_history(s, selected, cp.history_bytes)?;
         s.items = cp.transcript;
         s.accept()?;
         s.persist()?;
+    }
+    if restore_files {
+        git_store::drop_tail(s, &files[index..])?;
         for file in &files[index..] {
             fs::remove_file(file)?
         }
+    }
+    if force && !conflicts.is_empty() {
+        s.overwritten = Some(Backup {
+            files: conflicts
+                .into_iter()
+                .map(|name| {
+                    let old = now.get(&name).cloned();
+                    let new = restored.get(&name).cloned();
+                    (name, old, new)
+                })
+                .collect(),
+        });
     }
     Ok(updates.len())
 }
@@ -527,4 +644,34 @@ fn link_bytes(p: &Path) -> Vec<u8> {
             .flat_map(u16::to_le_bytes)
             .collect()
     }
+}
+
+pub fn put_back(s: &mut Session) -> Result<usize> {
+    let Some(backup) = s.overwritten.as_ref() else {
+        return Ok(0);
+    };
+    let current = snapshot(s)?;
+    let mut paths = vec![];
+    for (name, old, expected) in &backup.files {
+        let p = check_path(&s.cwd, name)?;
+        ensure!(
+            current.get(name) == expected.as_ref(),
+            "file changed again after rewind: {name}"
+        );
+        if let Some(v) = old {
+            bytes(s, Some(v))?;
+        }
+        paths.push((p, old, expected));
+    }
+    for (i, (p, old, _)) in paths.iter().enumerate() {
+        if let Err(e) = restore(s, p, old.as_ref()) {
+            for (path, _, after) in paths[..=i].iter().rev() {
+                restore(s, path, after.as_ref())?
+            }
+            return Err(e);
+        }
+    }
+    let n = paths.len();
+    s.overwritten = None;
+    Ok(n)
 }

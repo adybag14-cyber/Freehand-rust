@@ -62,6 +62,7 @@ pub fn finish(home: &Path, s: &Session, task: &str, answer: &str, elapsed: Durat
             let http = provider::client(&cfg)?;
             let sid = uuid::Uuid::new_v4().to_string();
             let ep = provider::Endpoint {
+                ends: Default::default(),
                 home: &home,
                 id: &sid,
                 http: &http,

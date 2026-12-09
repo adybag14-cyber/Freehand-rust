@@ -21,6 +21,7 @@ mod completion;
 pub mod menu;
 pub mod paste;
 mod prompt;
+pub mod screen;
 pub mod title;
 pub const COMMANDS: &str = "/help /quit /exit /status /usage /model /effort /thinking /theme /resume /new /clear /rename /context /skills /mcp /undo /rewind /diff /copy /fork /branch /export /vim /mouse /login /logout /init /review";
 fn dirs(home: &Path, cwd: &Path, trusted: bool) -> Vec<PathBuf> {
@@ -192,7 +193,7 @@ pub fn line_editor(home: &Path, s: &Session) -> Result<Reedline> {
 }
 pub fn input(editor: &mut Reedline, s: &Session, home: &Path) -> Result<Option<String>> {
     let prompt = DefaultPrompt::new(
-        DefaultPromptSegment::Basic(s.config.model.clone()),
+        DefaultPromptSegment::Basic(format!("{} · Ask anything", s.config.model)),
         DefaultPromptSegment::Basic(s.meter.line()),
     );
     let cfg = settings::optional(&home.join("config.json"))?;
@@ -208,11 +209,23 @@ pub fn input(editor: &mut Reedline, s: &Session, home: &Path) -> Result<Option<S
         base: prompt,
         light,
     };
-    Ok(match editor.read_line(&prompt)? {
-        Signal::Success(text) | Signal::HostCommand(text) => Some(text),
-        Signal::CtrlD => None,
-        _ => Some(String::new()),
-    })
+    loop {
+        match editor.read_line(&prompt)? {
+            Signal::HostCommand(cmd) if cmd == "/?key" => {
+                if editor.current_buffer_contents().is_empty() {
+                    if screen::shortcuts()? {
+                        return Ok(None);
+                    }
+                    screen::replay(s)?;
+                } else {
+                    editor.run_edit_commands(&[EditCommand::InsertChar('?')]);
+                }
+            }
+            Signal::Success(text) | Signal::HostCommand(text) => return Ok(Some(text)),
+            Signal::CtrlD => return Ok(None),
+            _ => return Ok(Some(String::new())),
+        }
+    }
 }
 pub fn pick(home: &Path, cwd: &Path, all: bool) -> Result<Option<session::Entry>> {
     let mut all = all;
@@ -322,4 +335,29 @@ pub fn display_setting(home: &Path, cmd: &str, arg: &str) -> Result<()> {
         "/theme" => bail!("use /theme dark, light or auto"),
         _ => bail!("use /thinking off, titles or full"),
     }
+}
+
+pub fn reviewed_restore(
+    s: &mut Session,
+    p: Option<&Path>,
+    files: bool,
+    history: bool,
+) -> Result<usize> {
+    let result = match p {
+        Some(p) => crate::snapshots::rewind(s, p, files, history),
+        None => crate::snapshots::undo(s),
+    };
+    if let Err(error) = &result
+        && error.is::<crate::snapshots::Conflict>()
+    {
+        eprintln!("{error}");
+        let rows = ["No, keep my changes".into(), "Yes, overwrite them".into()];
+        if matches!(
+            menu::select("Overwrite those changes too?", &rows, false)?,
+            menu::Select::Choose(1)
+        ) {
+            return crate::snapshots::overwrite(s, p, files, history);
+        }
+    }
+    result
 }

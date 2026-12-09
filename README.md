@@ -1,6 +1,6 @@
 # Freehand Rust
 
-A native Rust port of the terminal CLI from Microsoft's [Freehand](https://github.com/microsoft/FreeHand/tree/7c8013e2336638d87c8cbb46d8897c3ddb83b8c8). The model receives the original system prompt, one Bash tool, an editable transcript and a usage meter. The terminal, session store, HTTP clients, authentication and command runner are Rust. This independent project is maintained by [adybag14-cyber](https://github.com/adybag14-cyber).
+A native Rust port of the terminal CLI from Microsoft's [Freehand](https://github.com/microsoft/FreeHand/tree/114545c3dfeaaa4c89a002c44178c88658ffd7d1). The model receives the original system prompt, one Bash tool, an editable transcript and a usage meter. The terminal, session store, HTTP clients, authentication and command runner are Rust. This independent project is maintained by [adybag14-cyber](https://github.com/adybag14-cyber).
 
 ## Install
 
@@ -49,7 +49,7 @@ freehand --provider openai-chat --api-base http://127.0.0.1:8000/v1 --auth none 
 | `freehand -c` | Continue the latest session here. |
 | `freehand --resume ID` | Open a session by ID or unique prefix. Add `--fork` for a copy. |
 | `freehand sessions export ID -o chat.html` | Export the transcript as HTML. Use a `.md` filename for Markdown. |
-| `freehand sessions rm ID` | Move a session into the local trash. |
+| `freehand sessions rm ID` | Delete the selected saved session and its request trace. The interactive session picker can move sessions into the local trash. |
 | `freehand stats` | Compare recent Freehand, Codex and Claude Code token use. Add `--days N` or `--by-model`. |
 | `freehand status` | Show whether credentials are available. |
 
@@ -57,7 +57,7 @@ Type `/help` in a session to see interactive commands. A bare assistant reply en
 
 ## Storage and configuration
 
-The port uses `~/.freehand-rust` by default. Set `FREEHAND_HOME` to choose another directory. The binary stores API keys and OAuth tokens in `auth.json` in that directory. Point it at a private directory accessible to your user account. On Unix, credential files are created with mode 0600. On Windows they inherit the directory's ACL.
+New installations use `~/.freehand`. When only an older `~/.freehand-rust` directory exists, the CLI keeps using it. Set `FREEHAND_HOME` to choose a directory explicitly. The binary stores API keys and OAuth tokens in `auth.json` in that directory. Point it at a private directory accessible to your user account. On Unix, credential files are created with mode 0600. On Windows they inherit the directory's ACL.
 
 Global defaults live in `config.json`. Each session stores its provider settings, prompt, logs and `transcript.json`. The transcript uses the provider's native message format in an object with an `items` array. The agent can edit this file during a command. The next request incorporates the edit and the completed tool result. Invalid JSON restores the previous transcript. When the provider rejects an edited transcript, the CLI retries with the previous context.
 
@@ -69,10 +69,11 @@ Example config for a local server:
   "api_base": "http://127.0.0.1:8000/v1",
   "model": "your-installed-model",
   "auth": "none",
-  "bash_timeout_s": 120,
-  "max_turns": 100
+  "bash_timeout_s": 120
 }
 ```
+
+Set `max_turns` or `stream` in a session’s own `config.json` to override the runtime limit or transport for that session. `freehand status` and `freehand doctor` return a nonzero exit status when the selected credentials are missing.
 
 The usage meter tracks provider-reported token counts. Cost estimates use upstream's prices at the reference revision or a custom `pricing_per_token` object in the config. Unknown prices are reported as unknown. The full output of each shell command stays in the session's log directory when the transcript excerpt is truncated.
 
@@ -90,7 +91,7 @@ freehand mcp remove docs
 
 ## Port coverage
 
-The [CLI coverage record](CLI-PARITY.md) tracks the command surface and behavior against the pinned Microsoft revision. The port includes a native terminal editor, workspace snapshots and undo, request tracing, optional compaction, cloud service presets, and an ACP v1 stdio adapter. All 14 upstream terminal/editor subcommands are represented. The browser and Electron workbenches are separate upstream interfaces.
+The [CLI coverage record](CLI-PARITY.md) tracks the command surface and behavior against the pinned Microsoft revision. The port includes a native terminal editor, workspace snapshots and undo, request tracing, optional compaction, cloud service presets, and an ACP v1 stdio adapter. The Linux comparison runs both executables and records 196 observations across the 14 upstream terminal/editor subcommands and default terminal. Rust 0.3.0 matches 195. It requires explicit authorization for a model-selected Bash command. The browser and Electron workbenches are separate upstream interfaces.
 
 The optional Copilot integration uses Microsoft's Rust SDK 2.0.6. Build with `cargo install --locked --git https://github.com/adybag14-cyber/Freehand-rust --features copilot-bundled` for the SDK-managed runtime, or use `--features copilot-sdk` and set `FREEHAND_COPILOT_LIBRARY` to the matching native runtime library. GitHub's CI executable includes the local-runtime adapter. Then run `freehand login copilot`. The SDK keeps its sign-in in its own directory and enforces managed-policy checks before and after each model turn.
 
@@ -112,4 +113,4 @@ The integration tests run the compiled CLI against local scripted HTTP servers a
 
 ## License
 
-The [original MIT license](LICENSE) and Microsoft Corporation copyright are preserved. The prompt, Bash tool schema and initial pricing table come from the pinned upstream revision.
+The [original MIT license](LICENSE) and Microsoft Corporation copyright are preserved. The prompt, Bash tool schema, initial pricing, shortcut and command help text, and export stylesheet come from the pinned upstream revision.

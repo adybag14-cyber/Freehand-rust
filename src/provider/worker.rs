@@ -19,6 +19,7 @@ pub fn serve(home: &Path) -> Result<()> {
     cfg.resolve()?;
     let http = client(&cfg)?;
     let endpoint = Endpoint {
+        ends: std::cell::RefCell::new(serde_json::from_value(request["ends"].clone())?),
         http: &http,
         home,
         config: &cfg,
@@ -64,7 +65,7 @@ pub fn invoke(
             writeln!(
                 input,
                 "{}",
-                json!({"config":endpoint.config,"id":endpoint.id,"items":items,"prompt":prompt,"tools":tools})
+                json!({"ends":*endpoint.ends.borrow(),"config":endpoint.config,"id":endpoint.id,"items":items,"prompt":prompt,"tools":tools})
             )?;
         }
         let output = child

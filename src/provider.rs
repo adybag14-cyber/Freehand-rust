@@ -17,6 +17,8 @@ pub struct Call {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Reply {
+    #[serde(default)]
+    pub refusal: Option<String>,
     pub incomplete: bool,
     pub items: Vec<Value>,
     pub calls: Vec<Call>,
@@ -73,12 +75,56 @@ pub fn client(config: &Config) -> Result<Client> {
         .timeout(Duration::from_millis(config.stream_idle_timeout_ms))
         .build()?)
 }
+pub fn append_note(items: &mut Vec<Value>, cfg: &Config, text: &str) {
+    let model = cfg
+        .model
+        .find("claude-")
+        .map(|i| &cfg.model[i..])
+        .unwrap_or(&cfg.model);
+    let prefixes = [
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5",
+        "claude-mythos",
+    ];
+    let newer = [
+        "claude-opus-",
+        "claude-sonnet-",
+        "claude-haiku-",
+        "claude-fable-",
+    ]
+    .iter()
+    .any(|prefix| model.starts_with(prefix))
+        && model
+            .split('-')
+            .nth(2)
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|n| n >= 6);
+    if cfg.provider == Provider::Anthropic
+        && (prefixes.iter().any(|p| model.starts_with(p)) || newer)
+        && let Some(last) = items.last_mut()
+    {
+        if last["role"] == "system" && last["content"].is_string() {
+            last["content"] = format!("{}\n{text}", last["content"].as_str().unwrap()).into();
+            return;
+        }
+        if last["role"] == "user" {
+            items.push(json!({"role":"system","content":text}));
+            return;
+        }
+    }
+    items.push(cfg.provider.message(text, true));
+}
 fn tool() -> Value {
     let mut t: Value =
         serde_json::from_str(include_str!("../assets/bash-tool.json")).expect("bundled schema");
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "the current user".into());
+        .ok()
+        .or_else(|| crate::diagnostics::command_text("id", &["-un"]))
+        .unwrap_or_else(|| "the current user".into());
     t["description"] = json!(t["description"].as_str().unwrap().replace("{user}", &user));
     t
 }
@@ -126,7 +172,7 @@ fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, plan: bool) ->
             ("chat/completions", b)
         }
         Provider::Anthropic => {
-            let tool = json!({"name":"bash","description":t["description"],"input_schema":t["parameters"]});
+            let tool = json!({"name":"bash","description":t["description"],"input_schema":t["parameters"],"eager_input_streaming":true});
             let route = if config.api_base.trim_end_matches('/').ends_with("/v1") {
                 "messages"
             } else {
@@ -146,6 +192,17 @@ fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, plan: bool) ->
             .extend(crate::effort::chat(config).as_object().unwrap().clone());
     }
     if config.provider == Provider::Anthropic {
+        if let Some(messages) = body["messages"].as_array_mut() {
+            for i in 0..messages.len() {
+                if messages[i]["role"] == "system"
+                    && messages
+                        .get(i + 1)
+                        .is_some_and(|m| m["role"] != "assistant")
+                {
+                    messages[i]["role"] = "user".into();
+                }
+            }
+        }
         let old = [
             "claude-haiku-4-5",
             "claude-sonnet-4-5",
@@ -195,6 +252,48 @@ fn wire(config: &Config, prompt: &str, items: &[Value], id: &str, plan: bool) ->
         body,
     )
 }
+fn mark_cache_points(messages: &mut [Value], ends: &[usize]) {
+    if messages.len() < 2 {
+        return;
+    }
+    let used = messages
+        .iter()
+        .flat_map(|m| m["content"].as_array())
+        .flatten()
+        .filter(|b| b.get("cache_control").is_some())
+        .count();
+    let mut points = std::collections::BTreeSet::new();
+    for &end in ends.iter().rev() {
+        if points.len() >= 3usize.saturating_sub(used) {
+            break;
+        }
+        let Some(start) = end.checked_sub(1) else {
+            continue;
+        };
+        for index in (0..=start.min(messages.len() - 2)).rev() {
+            let message = &messages[index];
+            let Some(b) = message["content"].as_array().and_then(|v| v.last()) else {
+                continue;
+            };
+            if matches!(message["role"].as_str(), Some("assistant" | "user"))
+                && b.is_object()
+                && b.get("cache_control").is_none()
+                && !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                && !(b["type"] == "text" && b["text"].as_str().is_none_or(str::is_empty))
+            {
+                points.insert(index);
+                break;
+            }
+        }
+    }
+    for i in points {
+        messages[i]["content"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["cache_control"] = json!({"type":"ephemeral"});
+    }
+}
 fn authorize(req: RequestBuilder, config: &Config, key: Option<&str>) -> RequestBuilder {
     if config.provider == Provider::Anthropic && config.auth != "google" {
         let req = req.header("anthropic-version", "2023-06-01");
@@ -239,7 +338,25 @@ fn plain(v: &Value) -> String {
         .collect()
 }
 fn parse(provider: Provider, v: Value) -> Result<Reply> {
+    let refusal = v.get("refusal").is_some_and(|v| !v.is_null())
+        || v["stop_reason"] == "refusal"
+        || v["choices"][0]["finish_reason"] == "content_filter"
+        || v["choices"][0]["message"]["refusal"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        || v["output"].as_array().into_iter().flatten().any(|item| {
+            item["type"] == "message"
+                && item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p["type"] == "refusal")
+        });
     let mut r = Reply {
+        refusal:refusal.then(||{
+            let category=v["stop_details"]["category"].as_str().or(v["refusal"]["category"].as_str()).filter(|s|!s.is_empty()).map(|s|format!(" ({s})")).unwrap_or_default();
+            format!("the model's safety classifier declined this turn{category}; nothing from that response was kept or run")
+        }),
         incomplete: v["status"] == "incomplete"
             || v["choices"][0]["finish_reason"] == "length"
             || v["stop_reason"] == "max_tokens",
@@ -248,6 +365,9 @@ fn parse(provider: Provider, v: Value) -> Result<Reply> {
         text: String::new(),
         usage: v["usage"].clone(),
     };
+    if r.refusal.is_some() {
+        return Ok(r);
+    }
     match provider {
         Provider::OpenaiResponses => {
             ensure!(
@@ -270,7 +390,15 @@ fn parse(provider: Provider, v: Value) -> Result<Reply> {
                     Some("reasoning") if !it["encrypted_content"].is_string() => continue,
                     _ => {}
                 }
-                r.items.push(it.clone());
+                let mut saved = it.clone();
+                if matches!(
+                    saved["type"].as_str(),
+                    Some("message" | "function_call" | "reasoning")
+                ) && let Some(obj) = saved.as_object_mut()
+                {
+                    obj.remove("status");
+                }
+                r.items.push(saved);
             }
         }
         Provider::OpenaiChat | Provider::Copilot => {
@@ -323,6 +451,7 @@ pub struct Endpoint<'a> {
     pub home: &'a Path,
     pub config: &'a Config,
     pub id: &'a str,
+    pub ends: std::cell::RefCell<Vec<usize>>,
 }
 impl Endpoint<'_> {
     pub fn request(
@@ -331,7 +460,15 @@ impl Endpoint<'_> {
         items: &[Value],
         mut event: impl FnMut(Value),
     ) -> Result<Reply> {
-        self.with_tools(prompt, items, true, &mut event)
+        let reply = self.with_tools(prompt, items, true, &mut event)?;
+        if self.config.provider == Provider::Anthropic {
+            let mut ends = self.ends.borrow_mut();
+            if ends.len() == 3 {
+                ends.remove(0);
+            }
+            ends.push(items.len());
+        }
+        Ok(reply)
     }
     pub fn with_tools(
         &self,
@@ -355,12 +492,26 @@ impl Endpoint<'_> {
         let affinity = if uuid::Uuid::parse_str(self.id).is_ok() {
             self.id.to_owned()
         } else {
-            use sha2::{Digest, Sha256};
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&Sha256::digest(self.id.as_bytes())[..16]);
-            uuid::Uuid::from_bytes(bytes).to_string()
+            let meta = crate::settings::optional(
+                &self
+                    .home
+                    .join("sessions")
+                    .join(self.id)
+                    .join(".state/meta.json"),
+            )?;
+            meta["session_id"]
+                .as_str()
+                .and_then(|v| uuid::Uuid::parse_str(v).ok())
+                .unwrap_or_else(uuid::Uuid::new_v4)
+                .to_string()
         };
         let (url, mut body) = wire(c, prompt, items, &affinity, plan);
+        if c.provider == Provider::Anthropic {
+            body["cache_control"] = json!({"type":"ephemeral"});
+            if tools && let Some(messages) = body["messages"].as_array_mut() {
+                mark_cache_points(messages, &self.ends.borrow());
+            }
+        }
         if !tools {
             body.as_object_mut().unwrap().remove("tools");
             body.as_object_mut().unwrap().remove("parallel_tool_calls");
@@ -402,7 +553,8 @@ impl Endpoint<'_> {
             let record = crate::trace::Attempt::begin(self.home, self.id, &body)?;
             let request = authorize(self.http.post(&url), c, key.as_deref())
                 .header("session_id", &affinity)
-                .json(&body);
+                .header("Content-Type", "application/json")
+                .body(crate::trace::format::json(&body, false));
             let result = request.send();
             if let Some(t) = &record {
                 match &result {
@@ -416,11 +568,13 @@ impl Endpoint<'_> {
 
             match result {
                 Ok(resp) if resp.status().is_success() => {
-                    let sse = resp
+                    let media = resp
                         .headers()
                         .get("content-type")
                         .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| v.starts_with("text/event-stream"));
+                        .unwrap_or("");
+                    let sse = media.contains("event-stream")
+                        || (body["stream"] == true && !media.contains("json"));
                     let decoded = if sse {
                         crate::streams::read(BufReader::new(resp), c.provider, &mut event)
                     } else {
@@ -447,9 +601,6 @@ impl Endpoint<'_> {
                         t.finish(json!({"status":"received","response":v}))?;
                     }
                     let reply = parse(c.provider, v)?;
-                    if !sse && !reply.text.is_empty() {
-                        event(json!({"type":"text","delta":reply.text}))
-                    }
                     return Ok(reply);
                 }
                 Ok(resp) => {
@@ -508,12 +659,19 @@ impl Endpoint<'_> {
     }
 }
 pub fn models(home: &Path, c: &Config) -> Result<Vec<String>> {
+    Ok(model_details(home, c)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect())
+}
+pub fn model_details(home: &Path, c: &Config) -> Result<Vec<(String, String)>> {
     if c.provider == Provider::Copilot {
-        return Ok(serde_json::from_value(crate::copilot::invoke(
+        let names: Vec<String> = serde_json::from_value(crate::copilot::invoke(
             home,
             json!({"op":"models"}),
             |_| {},
-        )?)?);
+        )?)?;
+        return Ok(names.into_iter().map(|s| (s.clone(), s)).collect());
     }
     let (key, _) = auth::credential(home, c)?;
     let mut base = c.api_base.trim_end_matches('/').to_owned();
@@ -529,24 +687,33 @@ pub fn models(home: &Path, c: &Config) -> Result<Vec<String>> {
         "expected model list"
     );
     let mut models = Vec::new();
-    for field in ["data", "models"] {
+    for (field, aliases) in [("models", false), ("data", true), ("models", true)] {
         for m in v[field].as_array().into_iter().flatten() {
             if m["visibility"].as_str().unwrap_or("list") != "list" {
                 continue;
             }
-            if let Some(id) = m["slug"]
-                .as_str()
-                .or(m["id"].as_str())
-                .or(m["model"].as_str())
-                .or(m["name"].as_str())
-            {
-                models.push(id.to_owned());
+            let id = m["slug"].as_str().or_else(|| {
+                aliases
+                    .then(|| {
+                        m["id"]
+                            .as_str()
+                            .or(m["model"].as_str())
+                            .or(m["name"].as_str())
+                    })
+                    .flatten()
+            });
+            if let Some(id) = id {
+                let name = if field == "models" || c.provider == Provider::Anthropic {
+                    m["display_name"].as_str().unwrap_or(id)
+                } else {
+                    id
+                };
+                models.push((id.to_owned(), name.to_owned()));
             }
         }
         if !models.is_empty() {
             break;
         }
     }
-    models.sort();
     Ok(models)
 }

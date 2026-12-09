@@ -12,16 +12,21 @@ use std::{
     time::SystemTime,
 };
 
+mod edit;
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meter {
     pub turn: u64,
+    pub tool_calls: u64,
+    pub model_calls: u64,
+    pub transcript_edits: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
     pub cache_write_tokens: u64,
     pub last_context_tokens: u64,
     pub cost_usd: Option<f64>,
+    pub partial_cost_usd: f64,
     pub start: u64,
 }
 impl Meter {
@@ -78,17 +83,30 @@ impl Meter {
         } else {
             u["cost_usd"].as_f64().or_else(|| u["cost"].as_f64())
         };
-        self.cost_usd = self.cost_usd.zip(cost).map(|(a, b)| a + b);
+        self.partial_cost_usd =
+            self.cost_usd.unwrap_or(self.partial_cost_usd) + cost.unwrap_or(0.0);
+        self.partial_cost_usd = (self.partial_cost_usd * 1e6).round_ties_even() / 1e6;
+        self.cost_usd = self.cost_usd.and(cost).map(|_| self.partial_cost_usd);
         self.turn += 1;
+        self.model_calls += 1;
+    }
+    pub fn usage(&self) -> Value {
+        json!({"model_calls":self.model_calls,"tool_calls":self.tool_calls,"input_tokens":self.input_tokens,"output_tokens":self.output_tokens,"cached_tokens":self.cached_tokens,"cache_write_tokens":self.cache_write_tokens,"cost_usd":self.cost_usd.unwrap_or(self.partial_cost_usd)})
     }
     pub fn line(&self) -> String {
+        self.status_line(None)
+    }
+    pub fn status_line(&self, window: Option<u64>) -> String {
         format!(
-            "[harness] turn {} | context {} tokens | total in {} (cached {}) out {}{} | {:.1} min elapsed",
+            "[harness] turn {} | context {}{} tokens | total in {} (cached {}) out {}{} | {:.1} min elapsed",
             self.turn,
-            self.last_context_tokens,
-            self.input_tokens,
-            self.cached_tokens,
-            self.output_tokens,
+            crate::presentation::number(self.last_context_tokens),
+            window
+                .map(|n| format!(" / {}", crate::presentation::number(n)))
+                .unwrap_or_default(),
+            crate::presentation::number(self.input_tokens),
+            crate::presentation::number(self.cached_tokens),
+            crate::presentation::number(self.output_tokens),
             self.cost_usd
                 .map(|c| format!(" | \u{24}{c:.2}"))
                 .unwrap_or_default(),
@@ -109,12 +127,18 @@ pub fn entries(home: &Path) -> Result<Vec<Entry>> {
     let mut all = Vec::new();
     if root.is_dir() {
         for item in fs::read_dir(root)? {
-            let dir = item?.path();
+            let item = item?;
+            if !item.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = item.path();
             let file = dir.join("session.json");
             if !file.is_file() {
                 continue;
             }
-            let v = settings::read(&file)?;
+            let Ok(v) = settings::read(&file) else {
+                continue;
+            };
             let Some(cwd) = v["cwd"].as_str() else {
                 continue;
             };
@@ -132,6 +156,48 @@ pub fn entries(home: &Path) -> Result<Vec<Entry>> {
     }
     all.sort_by_key(|e| std::cmp::Reverse(e.updated));
     Ok(all)
+}
+pub fn remove(home: &Path, entry: &Entry) -> Result<()> {
+    let root = home.canonicalize()?;
+    ensure!(
+        entry.dir.canonicalize()? == root.join("sessions").join(&entry.id),
+        "invalid session directory"
+    );
+    let trace = home.join("trace").join(&entry.id);
+    if trace.try_exists()? {
+        ensure!(
+            trace.canonicalize()? == root.join("trace").join(&entry.id),
+            "invalid trace directory"
+        );
+    }
+    let lock = settings::lock(&entry.dir, "session.lock", false)?;
+    let upstream = settings::lock(&entry.dir.join(".state"), "session.lock", false)?;
+    let holder = tempfile::Builder::new()
+        .prefix(".removing-")
+        .tempdir_in(home)?;
+    let target = holder.path().join("session");
+    // Windows cannot move the directory while its lock files are open. Move the
+    // public session marker under both locks so a new opener cannot take ownership.
+    let marker = entry.dir.join("session.json");
+    let hidden = holder.path().join("session.json");
+    fs::rename(&marker, &hidden).context("hide the session before deletion")?;
+    drop(upstream);
+    drop(lock);
+    if let Err(e) = fs::rename(&entry.dir, &target) {
+        fs::rename(&hidden, &marker).context("restore the session after a failed move")?;
+        return Err(e).context("move the idle session for deletion");
+    }
+    if trace.try_exists()?
+        && let Err(e) = fs::rename(&trace, holder.path().join("trace"))
+    {
+        let held = holder.keep();
+        fs::rename(held.join("session"), &entry.dir)?;
+        fs::rename(held.join("session.json"), &marker)?;
+        fs::remove_dir(held)?;
+        return Err(e.into());
+    }
+    holder.close().context("delete the session and trace")?;
+    Ok(())
 }
 pub fn find(home: &Path, prefix: &str) -> Result<Entry> {
     ensure!(!prefix.is_empty(), "empty session ID");
@@ -166,30 +232,55 @@ pub struct Session {
     pub meter: Meter,
     pub trusted: bool,
     pub last_good: Option<Vec<Value>>,
-    _guard: fs::File,
-    _upstream_guard: fs::File,
+    pub overwritten: Option<crate::snapshots::Backup>,
+    guards: Option<(fs::File, fs::File)>,
+    released_config: Option<Vec<u8>>,
     saved: Vec<u8>,
 }
 fn transcript_bytes(items: &[Value]) -> Result<Vec<u8>> {
-    let mut raw = serde_json::to_vec_pretty(&json!({"items":items}))?;
+    let mut raw = crate::mcp::output::pretty(&json!({"items":items}))?.into_bytes();
     raw.push(b'\n');
     Ok(raw)
 }
 impl Session {
     pub fn new(home: &Path, cwd: &Path, config: Config, trusted: bool) -> Result<Self> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let dir = home.join("sessions").join(&id);
-        fs::create_dir_all(&dir)?;
+        Self::create(home, cwd, config, trusted, false)
+    }
+    pub fn create(
+        home: &Path,
+        cwd: &Path,
+        mut config: Config,
+        trusted: bool,
+        interactive: bool,
+    ) -> Result<Self> {
+        config.progress_updates.get_or_insert(interactive);
+        let parent = home.join("sessions");
+        fs::create_dir_all(&parent)?;
+        let (id, dir) = loop {
+            let id = format!(
+                "{}-{}",
+                chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                &uuid::Uuid::new_v4().simple().to_string()[..6]
+            );
+            let dir = parent.join(&id);
+            match fs::create_dir(&dir) {
+                Ok(()) => break (id, dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        fs::create_dir_all(dir.join("log"))?;
         let guard = settings::lock(&dir, "session.lock", false)?;
         let upstream_guard = settings::lock(&dir.join(".state"), "session.lock", false)?;
         let mut stored = serde_json::to_value(&config)?;
         stored["workdir"] = json!(cwd);
         stored["project_instructions"] = json!(trusted);
         settings::save(&dir.join("config.json"), &stored)?;
-        settings::write(
-            &dir.join("prompt.md"),
-            include_bytes!("../assets/prompt.md"),
-        )?;
+        let mut prompt = include_str!("../assets/prompt.md").to_owned();
+        if interactive {
+            prompt.push_str(crate::compaction::note("interactive"));
+        }
+        settings::write(&dir.join("prompt.md"), prompt.as_bytes())?;
         let mut s = Self {
             id,
             dir,
@@ -203,14 +294,15 @@ impl Session {
             },
             trusted,
             last_good: None,
-            _guard: guard,
-            _upstream_guard: upstream_guard,
+            overwritten: None,
+            guards: Some((guard, upstream_guard)),
+            released_config: None,
             saved: vec![],
         };
         s.persist()?;
         settings::save(
             &s.dir.join("session.json"),
-            &json!({"id":s.id,"cwd":cwd,"trusted":trusted}),
+            &json!({"id":s.id,"cwd":cwd,"project":cwd,"interactive":interactive,"trusted":trusted,"created":chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%z").to_string()}),
         )?;
         Ok(s)
     }
@@ -252,6 +344,9 @@ impl Session {
             (items(serde_json::from_slice(&raw)?)?, raw)
         };
         let mut meter: Meter = serde_json::from_value(state.clone())?;
+        if state.get("model_calls").is_none() {
+            meter.model_calls = meter.turn;
+        }
         if meter.start == 0 {
             meter.start = state["t0"]
                 .as_f64()
@@ -259,6 +354,7 @@ impl Session {
                 .unwrap_or_else(auth::now);
         }
         if state["cost_known"] == false {
+            meter.partial_cost_usd = meter.cost_usd.unwrap_or(meter.partial_cost_usd);
             meter.cost_usd = None;
         }
 
@@ -279,10 +375,43 @@ impl Session {
                 .as_bool()
                 .unwrap_or(raw_cfg["project_instructions"] == true),
             last_good,
-            _guard: guard,
-            _upstream_guard: upstream_guard,
+            overwritten: None,
+            guards: Some((guard, upstream_guard)),
+            released_config: None,
             saved,
         })
+    }
+    /// A terminal owns the session during an operation. While waiting for a person
+    /// both the Microsoft CLI and other Rust processes may complete another turn.
+    pub fn release_for_input(&mut self) -> Result<()> {
+        if self.guards.is_some() {
+            self.released_config = Some(fs::read(self.dir.join("config.json"))?);
+            self.guards.take();
+        }
+        Ok(())
+    }
+    pub fn resume_operation(&mut self) -> Result<()> {
+        if self.guards.is_some() {
+            return Ok(());
+        }
+        ensure!(
+            self.dir.join("session.json").is_file(),
+            "the saved session was removed"
+        );
+        let mut current = Self::open(Entry {
+            id: self.id.clone(),
+            dir: self.dir.clone(),
+            cwd: self.cwd.clone(),
+            updated: SystemTime::now(),
+        })?;
+        if self.released_config.as_deref()
+            == Some(fs::read(self.dir.join("config.json"))?.as_slice())
+        {
+            current.config = self.config.clone();
+        }
+        current.overwritten = self.overwritten.take();
+        *self = current;
+        Ok(())
     }
     pub fn save_config(&self) -> Result<()> {
         let path = self.dir.join("config.json");
@@ -303,6 +432,14 @@ impl Session {
             .as_object_mut()
             .unwrap()
             .extend(own.as_object().unwrap().clone());
+        state["cost_known"] = json!(self.meter.cost_usd.is_some());
+        state["cost_usd"] = json!(self.meter.cost_usd.unwrap_or(self.meter.partial_cost_usd));
+        state["t0"] = json!(self.meter.start);
+        if !state["session_id"].is_string() {
+            state["session_id"] = uuid::Uuid::new_v4().to_string().into();
+        }
+        state["transcript_sha"] = format!("{:x}", Sha256::digest(&raw)).into();
+        state["transcript_edit_pending"] = self.last_good.is_some().into();
         state["checkpoint"] = json!(self.items);
         state["previous_sha"] = json!(format!("{:x}", Sha256::digest(&self.saved)));
         settings::save(&self.dir.join(".state/meta.json"), &state)?;
@@ -311,33 +448,80 @@ impl Session {
         Ok(())
     }
     pub fn edit(&mut self, event: &mut impl FnMut(Value)) -> Result<()> {
-        let mut raw = fs::read(self.dir.join("transcript.json"))?;
-        if raw == self.saved {
-            return Ok(());
-        }
-        let changed = serde_json::from_slice(&raw)
-            .map_err(anyhow::Error::from)
-            .and_then(items);
-        match changed {
-            Ok(new) => {
-                let before = self.items.len();
-                let after = new.len();
-                if self.last_good.is_none() {
-                    self.last_good = Some(self.items.clone());
-                    settings::save(&self.dir.join(".state/rollback.json"), &self.items)?;
-                }
-                self.items = new;
-                event(
-                    json!({"type":"context_edit","before":before,"after":after,"when":"before the call"}),
-                );
-                std::mem::swap(&mut raw, &mut self.saved);
-            }
-            Err(e) => {
-                eprintln!("Ignored invalid transcript edit: {e}");
-                self.persist()?
-            }
+        if let Some(note) = self.adopt_edit("between turns", 0, event)? {
+            crate::provider::append_note(&mut self.items, &self.config, &note);
         }
         Ok(())
+    }
+    pub fn adopt_edit(
+        &mut self,
+        when: &str,
+        tail: usize,
+        event: &mut impl FnMut(Value),
+    ) -> Result<Option<String>> {
+        let path = self.dir.join("transcript.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let raw = fs::read(&path)?;
+        if raw == self.saved {
+            return Ok(None);
+        }
+        let parsed = serde_json::from_slice(&raw)
+            .map_err(anyhow::Error::from)
+            .and_then(items);
+        let new = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                self.persist()?;
+                return Ok(Some(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({e}); the previous transcript is used."
+                )));
+            }
+        };
+        let before = self.items.len();
+        let after = new.len();
+        let (b, bi) = edit::size(&self.items);
+        let (a, ai) = edit::size(&new);
+        let t0 = self.meter.last_context_tokens;
+        let t1 = if t0 > 0 && b > 0 {
+            Some(
+                (t0.saturating_sub((bi * 1500) as u64) as f64 * a as f64 / b as f64
+                    + (ai * 1500) as f64)
+                    .round_ties_even() as u64,
+            )
+        } else {
+            None
+        };
+        let viewed = if when == "between turns" {
+            None
+        } else {
+            edit::viewed(&self.items, &new)
+        };
+        let metrics = json!({"type":"context_edit","when":when,"before":before,"after":after,"bytes_before":self.saved.len(),"bytes_after":raw.len(),"tokens_before":(t0>0).then_some(t0),"tokens_after_est":t1,"images_before":bi,"images_after":ai,"viewed":viewed});
+        if self.last_good.is_none() {
+            settings::save(&self.dir.join(".state/rollback.json"), &self.items)?;
+            self.last_good = Some(self.items.clone());
+        }
+        crate::trace::edit(&self.dir, self.meter.turn, when, &self.items, &new)?;
+        crate::history::journal::write(
+            &self.dir,
+            &[
+                json!({"kind":"transcript_edit","when":when,"items_before":before,"items_after":after,"tail":tail,"tokens_before":t0,"tokens_after_est":t1,"ts":crate::auth::now()}),
+            ],
+        )?;
+        self.items = new;
+        self.saved = raw;
+        self.meter.transcript_edits += 1;
+        event(metrics);
+        let kept = if tail == 0 {
+            String::new()
+        } else {
+            format!("; the {tail} items of the current turn were appended after them")
+        };
+        Ok(Some(format!(
+            "[harness] loaded your edited transcript.json ({before} -> {after} items{kept})."
+        )))
     }
     pub fn accept(&mut self) -> Result<()> {
         if self.last_good.take().is_some() {

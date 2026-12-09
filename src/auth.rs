@@ -46,8 +46,21 @@ fn tokens(acct: &mut Value, result: &Value) -> Result<()> {
     acct["refresh_token"] = json!(token_string(result, "refresh_token")?);
     acct["expires_at"] = json!(now().saturating_add(ttl));
     if let Some(scopes) = result["scope"].as_str() {
-        acct["plan_usage"] = json!(scopes.split_whitespace().any(|s| s == PLAN));
+        let scopes = scopes.split_whitespace().collect::<Vec<_>>();
+        acct["plan_usage"] = json!(scopes.contains(&PLAN));
+        acct["scopes"] = json!(scopes);
     }
+    acct["token_type"] = result
+        .get("token_type")
+        .cloned()
+        .unwrap_or_else(|| "Bearer".into());
+    if let Some(id) = result["id_token"].as_str() {
+        acct["id_token"] = id.into();
+    }
+    acct["saved_at"] = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+        .into();
     Ok(())
 }
 fn client() -> Result<Client> {
@@ -56,9 +69,33 @@ fn client() -> Result<Client> {
         .timeout(Duration::from_secs(60))
         .build()?)
 }
+fn issuer() -> Result<String> {
+    let base = std::env::var("FREEHAND_AUTH_BASE")
+        .unwrap_or_else(|_| ISSUER.into())
+        .trim_end_matches('/')
+        .to_owned();
+    if base == ISSUER {
+        return Ok(base);
+    }
+    let url = Url::parse(&base)?;
+    ensure!(
+        std::env::var_os("FREEHAND_HOME").is_some()
+            && matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|h| h
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "custom test issuer requires a loopback address and an explicit Freehand home"
+    );
+    Ok(base)
+}
 fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
     Ok(client()?
-        .post(format!("{ISSUER}/api/accounts/oauth/token"))
+        .post(format!("{}/api/accounts/oauth/token", issuer()?))
         .form(fields)
         .send()?
         .error_for_status()?
@@ -111,7 +148,12 @@ fn login_flow(
     let redirect = format!("http://{}/auth/callback", listener.local_addr()?);
     let (state, nonce, verifier) = (random(), random(), random());
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut url = Url::parse(&format!("{ISSUER}/api/accounts/authorize"))?;
+    let issuer = issuer()?;
+    ensure!(
+        existing.is_null() || existing["issuer"].as_str().unwrap_or(ISSUER) == issuer,
+        "account belongs to another issuer"
+    );
+    let mut url = Url::parse(&format!("{issuer}/api/accounts/authorize"))?;
     let client_id = existing["client_id"]
         .as_str()
         .unwrap_or("dynamic_agent_client");
@@ -130,6 +172,9 @@ fn login_flow(
         ("code_challenge_method", "S256"),
         ("ext_agent_host_id", &host),
     ]);
+    if let Some(email) = existing["email"].as_str() {
+        url.query_pairs_mut().append_pair("login_hint", email);
+    }
     if existing.is_null() {
         url.query_pairs_mut()
             .append_pair("agent_name_hint", "Freehand Rust");
@@ -201,13 +246,15 @@ fn login_flow(
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload)?)?;
     let audience = &claims["aud"];
     ensure!(
-        claims["iss"] == ISSUER
+        claims["iss"] == issuer
             && (audience == issued
                 || audience
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v == issued)))
             && claims["nonce"] == nonce
-            && claims["exp"].as_u64().unwrap_or(0) > now().saturating_sub(60),
+            && claims["exp"]
+                .as_f64()
+                .is_some_and(|exp| exp.is_finite() && exp >= now().saturating_sub(60) as f64),
         "invalid ID token claims"
     );
     let sub = token_string(&claims, "sub")?;
@@ -215,19 +262,22 @@ fn login_flow(
         existing.is_null() || existing["subject"] == sub,
         "account differs from previous registration"
     );
-    let mut acct = json!({"subject":sub,"client_id":issued,"issuer":ISSUER,"email":claims["email"],"ext_agent_host_id":host});
+    let mut acct = json!({"subject":sub,"client_id":issued,"issuer":issuer,"email":claims["email"],"ext_agent_host_id":host});
     tokens(&mut acct, &token)?;
-    ensure!(
-        acct["plan_usage"] == true,
-        "sign-in did not grant the ChatGPT usage scope"
-    );
     let _guard = settings::lock(home, "auth.lock", true)?;
     let path = home.join("auth.json");
     let mut data = settings::optional(&path)?;
     data["accounts"][&sub] = acct;
     data["active"] = json!(sub);
     settings::save(&path, &data)?;
-    eprintln!("Signed in with ChatGPT.");
+    let a = &data["accounts"][&sub];
+    println!(
+        "Signed in with ChatGPT as {}.",
+        a["email"].as_str().unwrap_or(&sub)
+    );
+    if a["plan_usage"] != true {
+        return Err(crate::CommandExit(1,"Plan usage was not granted. Run `freehand login` again and allow it, or use an API key.".into()).into());
+    }
     Ok(())
 }
 fn active(data: &Value) -> Option<&Value> {
@@ -236,7 +286,7 @@ fn active(data: &Value) -> Option<&Value> {
         .and_then(|s| data["accounts"].get(s))
 }
 
-pub fn key(home: &Path, name: &str, remove: bool) -> Result<()> {
+pub fn key(home: &Path, name: &str, remove: bool) -> Result<bool> {
     let value = if remove {
         None
     } else {
@@ -248,7 +298,9 @@ pub fn key(home: &Path, name: &str, remove: bool) -> Result<()> {
             std::io::stdin().read_line(&mut line)?;
             line
         };
-        ensure!(!key.trim().is_empty(), "empty key");
+        if key.trim().is_empty() {
+            return Err(crate::CommandExit(1, "No key given; nothing was saved.".into()).into());
+        }
         Some(key.trim().to_owned())
     };
     let _guard = settings::lock(home, "auth.lock", true)?;
@@ -257,9 +309,14 @@ pub fn key(home: &Path, name: &str, remove: bool) -> Result<()> {
     if let Some(key) = value {
         data["api_keys"][name] = json!(key);
     } else if let Some(map) = data["api_keys"].as_object_mut() {
-        map.remove(name);
+        if map.remove(name).is_none() {
+            return Ok(false);
+        }
+    } else {
+        return Ok(false);
     }
-    settings::save(&path, &data)
+    settings::save(&path, &data)?;
+    Ok(true)
 }
 pub fn logout(home: &Path) -> Result<()> {
     let _guard = settings::lock(home, "auth.lock", true)?;
@@ -270,8 +327,13 @@ pub fn logout(home: &Path) -> Result<()> {
         if let Some(refresh) = acct["refresh_token"].as_str() {
             let revoke = (|| -> Result<()> {
                 let http = client()?;
+                let base = issuer()?;
+                ensure!(
+                    acct["issuer"].as_str().unwrap_or(ISSUER) == base,
+                    "account belongs to another issuer"
+                );
                 let config: Value = http
-                    .get(format!("{ISSUER}/.well-known/openid-configuration"))
+                    .get(format!("{base}/.well-known/openid-configuration"))
                     .send()?
                     .error_for_status()?
                     .json()?;
@@ -281,8 +343,10 @@ pub fn logout(home: &Path) -> Result<()> {
                         .context("missing revocation endpoint")?,
                 )?;
                 ensure!(
-                    url.scheme() == "https"
-                        && url.host_str().is_some_and(|h| h.ends_with(".openai.com")),
+                    (base == ISSUER
+                        && url.scheme() == "https"
+                        && url.host_str().is_some_and(|h| h.ends_with(".openai.com")))
+                        || (base != ISSUER && url.origin() == Url::parse(&base)?.origin()),
                     "invalid revocation endpoint"
                 );
                 http.post(url)
@@ -364,6 +428,12 @@ pub fn credential_after(
         data = settings::optional(&path)?;
         let id = token_string(&data, "active").context("run freehand login")?;
         let acct = &mut data["accounts"][&id];
+        ensure!(
+            acct["plan_usage"] == true
+                && acct["issuer"].as_str().unwrap_or(ISSUER) == ISSUER
+                && issuer()? == ISSUER,
+            "an official ChatGPT plan grant is required for the OpenAI endpoint"
+        );
         if acct["expires_at"].as_f64().unwrap_or_default() <= (now() + 300) as f64
             || rejected.is_some_and(|key| acct["access_token"] == key)
         {
@@ -392,6 +462,12 @@ pub fn credential_after(
         })
     {
         return Ok((Some(k), false));
+    }
+    if cfg.auth != "chatgpt"
+        && (cfg.provider == Provider::OpenaiChat
+            || cfg.api_base.trim_end_matches('/') != cfg.provider.api_base().trim_end_matches('/'))
+    {
+        return Ok((None, false));
     }
     bail!(
         "set {} or use freehand login; use --auth none for a keyless local endpoint",

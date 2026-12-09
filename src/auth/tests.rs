@@ -69,3 +69,17 @@ fn browser_callback_pkce_and_claims() {
         }
     }
 }
+
+#[test]
+fn a_registration_from_a_loopback_issuer_cannot_authorize_cloud_calls() {
+    let state = tempfile::tempdir().unwrap();
+    settings::save(&state.path().join("auth.json"),&json!({"active":"user","accounts":{"user":{
+        "issuer":"http://127.0.0.1:12000","client_id":"fixture","refresh_token":"fixture","access_token":"fixture","expires_at":now()+3600,"plan_usage":true
+    }}})).unwrap();
+    let mut cfg = Config {
+        auth: "chatgpt".into(),
+        ..Default::default()
+    };
+    cfg.resolve().unwrap();
+    assert!(credential(state.path(), &cfg).is_err());
+}

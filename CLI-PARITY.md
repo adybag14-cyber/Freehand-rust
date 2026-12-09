@@ -1,24 +1,49 @@
-# Terminal CLI coverage
+# Terminal CLI compatibility
 
-Reference revision [microsoft/FreeHand@7c8013e](https://github.com/microsoft/FreeHand/tree/7c8013e2336638d87c8cbb46d8897c3ddb83b8c8). This record covers terminal and headless use, editor integration and MCP. The implementation uses Rust. The comparison includes observable behavior as well as accepted command names.
+The comparison runs the installed Microsoft Freehand executable and the compiled Rust executable on the same inputs. The reference is [Microsoft Freehand 0.1.4 Preview at 114545c](https://github.com/microsoft/FreeHand/tree/114545c3dfeaaa4c89a002c44178c88658ffd7d1). The scope includes the default interactive terminal, headless mode and the 14 terminal and editor subcommands. The upstream `web` launcher, browser workbench and Electron app are outside that scope.
 
-| Upstream area | Native implementation and verification | Open differences |
-| --- | --- | --- |
-| Default terminal and `-p`, stdin, JSON Lines | A running binary is exercised against fixture providers. Windows ConPTY smoke covers a reviewed command and its result. Includes Emacs/Vi input, search, @file completion, session and model pickers, multiline input, clipboard images, queued input, cancellation and a usage display. | The Rust terminal uses its own scrollback and layout. Keyboard behavior has not been compared on every supported terminal. |
-| Bash tool, meter, editable context | The prompt, tool definition and starting prices derive from the pinned source. Tests cover process-tree timeout, working directory, partial replies, context adoption and rejected-edit rollback. | Interactive commands require review. Headless and editor runs accept literal authorized commands. |
-| Login, logout, status, check, models | Browser OAuth/PKCE, token refresh, API key storage, multiple accounts, catalog sync, Azure/Bedrock routing, and Google ADC via a Rust library. Model and shell round trips run through the normal harness. | Service-specific live account and subscription tests require credentials. Catalog sync, service presets and login paths are implemented. Account-specific responses vary by service. |
-| Copilot | Optional Microsoft Rust SDK 2.0.6. Uses the native runtime for device login, managed settings, history import and a single model turn. A Windows handshake passed with the SHA-256-verified 1.0.119 native runtime and an isolated profile. | Live subscription, model access and device sign-in remain unverified. |
-| Providers | OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, with SSE, tool assembly, usage and provider-native transcripts. Optional tool-free context summaries, progress reminders, HTTP retries, gateway routing and native transcript conversion. | Responses WebSocket steering and upgrade fallback are implemented. A local WebSocket server tests an accepted steer, its continuation and cumulative usage. Live ChatGPT transport behavior remains unverified. |
-| Sessions, fork, resume, export, trash | Per-session lock, atomic checkpoint, ID-prefix lookup and current-directory continuation. Markdown and HTML export. Fork keeps the original history. | A dated upstream-format fixture tests continuation, preservation of metadata and repair of unfinished calls. Compatibility across every historical version remains unverified. |
-| Workspace diff and undo | Content-addressed per-turn snapshots, size and ignore filters, link-object restoration, diff, undo and multi-turn rewind. Conflict checks run before workspace changes. | Snapshot storage differs from upstream's private Git repository. The two implementations use different on-disk snapshot formats. |
-| Trace, stats, doctor, gc, update | Request body reconstruction and SHA-256 verification, usage aggregation, Bash/config checks, cleanup preview, and Cargo update. | Trace and snapshot disk formats differ. |
-| Skills, commands, hooks | User and trusted-project instructions, skill discovery, Markdown commands with argument expansion, environment filtering and four lifecycle hooks. | Picker presentation differs. |
-| MCP | stdio and HTTP, pagination and tool calls. Persistent stdio servers use an authenticated local broker. | Legacy daemon socket layout is not shared. |
-| ACP v1 | Native subprocess sessions, streamed updates, text and inline image input, cancellation, history reload and per-session concurrency control. | Session-scoped stdio/HTTP bindings live in memory. The adapter replays text, images, thought summaries and tools. A reload requires fresh server definitions. |
-| Additional interfaces | The selected scope is CLI. | Browser workbench and Electron desktop application are separate upstream products. |
+| Linux executable comparison | Matching observations | Observations compared |
+| --- | ---: | ---: |
+| [Previously published Rust port](https://github.com/adybag14-cyber/Freehand-rust/tree/9badf4b989dc320e82f94661ed86d4b337446f40) | 62 | 196 |
+| Rust 0.3.0 | 195 | 196 |
 
-The upstream parser declares 15 top-level commands. The 14 terminal/editor commands in scope are exercised by the native command-surface test. The remaining command, `web`, launches the browser workbench. The regression suite runs with `cargo test --locked --features copilot-sdk`. It uses local models of the wire protocols and real subprocesses. A passing suite demonstrates these cases and does not certify full upstream parity.
+The remaining observed difference is shell authorization. When the model requests a fixed command that writes a marker in a temporary project, Microsoft executes it by default. Rust leaves the marker absent until the user approves that exact command. The comparison fails if this difference disappears or if any other observation differs. The installed Rust executable uses no Python interpreter or Python components.
 
-## Live Windows check
+## What the comparison exercises
 
-With Ollama serving a cached Llama 3.2 model on CPU, Freehand ran an authorized Bash command that read a random token from a file. In the run with the model-facing status line disabled, the model sent a final reply but quoted different file contents. All fields in the Chat Completions request carrying the actual Bash result matched the request built by the pinned Microsoft adapter for the same prompt and transcript. This case passes tool execution and fails answer fidelity. The scripted protocol tests check both sides of successful tool exchanges independently.
+| Area | Evidence from the running programs |
+| --- | --- |
+| Headless prompts and providers | The same scripted Responses, Chat Completions and Anthropic servers receive requests from both binaries. The suite examines streamed replies, completed items, tool arguments and output, edited context, refusals, usage, exit status and saved state. A local Bash subprocess makes observable file changes. |
+| Sessions and persistent data | List, continuation, fork, export and removal use real session directories. Each implementation verifies the other's request trace and undoes a file change from the other's private Git checkpoint. An idle terminal accepts a continuation written by a second process. |
+| Interactive terminal | A pseudo-terminal drives commands, trust, help, conflict handling, confirmed overwrite and recovery. Microsoft's full-screen tests also check startup, terminal restoration and shortcut navigation on a small screen. |
+| ACP and MCP | A real editor-protocol peer drives stdio sessions, cancellation, reload, concurrent prompts, image inputs, large history replay and session-specific MCP servers. An actual MCP server process handles fixture calls. |
+| Authentication and maintenance | The tests run login presets, loopback browser grants and logout, model discovery, status, doctor, stats, skills, trust, check, update and garbage collection. Update runs against a disposable package-manager executable so no installed package is changed. |
+
+The 196 observations are individual comparisons. Some compare entire JSON structures or stdout, stderr and exit status together. Others compare selected fields or filesystem effects. Paths, elapsed times and generated identifiers vary between runs. The [comparison code](qa/compare_cli.py) shows the normalization for each case. The JSON artifact records both observed values, the pinned Microsoft revision, the Rust revision and the candidate binary's SHA-256.
+
+The suite also runs 11 of Microsoft's ACP subprocess tests and four of its full-screen terminal tests on each executable. The test adapter selects the executable and preauthorizes the literal fixture commands for Rust. The assertions and peer drivers come from the pinned Microsoft checkout. [Test adapter](qa/upstream_stdio.py)
+
+## Reproduce on Linux
+
+Run these commands from the Rust checkout with Git, Bash, Python 3.11 or newer, a Rust toolchain and a working terminal available.
+
+```sh
+git clone https://github.com/microsoft/FreeHand.git .reference-freehand
+git -C .reference-freehand checkout --detach 114545c3dfeaaa4c89a002c44178c88658ffd7d1
+test_env=$(mktemp -d)
+python3 -m venv "$test_env/venv"
+py="$test_env/venv/bin/python"
+"$py" -m pip install ./.reference-freehand pytest
+cargo build --locked --features copilot-sdk
+"$py" qa/compare_cli.py --reference-tree .reference-freehand \
+  --reference "$test_env/venv/bin/freehand" --candidate target/debug/freehand \
+  --candidate-revision "$(git rev-parse HEAD)" --report "$test_env/comparison.json"
+"$py" qa/upstream_stdio.py --reference-tree .reference-freehand --junit "$test_env/microsoft.xml"
+"$py" qa/upstream_stdio.py --reference-tree .reference-freehand --candidate target/debug/freehand --junit "$test_env/rust.xml"
+```
+
+[GitHub Actions](https://github.com/adybag14-cyber/Freehand-rust/actions/workflows/ci.yml) runs the executable comparison on Linux and uploads the JSON and both JUnit files as `cli-parity`. Windows, Linux and macOS also build the release executable and run the native Rust suite with the Copilot SDK feature.
+
+## Verification limits
+
+The comparison uses loopback providers and an isolated home for each process. Live subscription login, provider-specific model entitlements, production ChatGPT WebSocket behavior, every historical session format and every terminal emulator remain unverified. The native WebSocket tests use a local server. The Rust terminal has its own renderer, and the persistent MCP daemon uses its own transport. The measured results do not establish complete behavioral equivalence.

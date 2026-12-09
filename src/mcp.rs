@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod output;
 mod persistent;
 pub mod scoped;
 type Cancel = (std::sync::Arc<std::sync::atomic::AtomicU64>, u64);
@@ -95,6 +96,7 @@ impl Drop for ChildServer {
     }
 }
 struct HttpServer {
+    version: String,
     client: Client,
     url: String,
     headers: reqwest::header::HeaderMap,
@@ -128,6 +130,7 @@ impl Transport {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?;
             return Ok(Self::Http(HttpServer {
+                version: VERSION.into(),
                 client,
                 url: url.to_owned(),
                 headers,
@@ -216,7 +219,7 @@ impl Transport {
                     .header("accept", "application/json, text/event-stream")
                     .json(&req);
                 if req["method"] != "initialize" {
-                    builder = builder.header("MCP-Protocol-Version", VERSION);
+                    builder = builder.header("MCP-Protocol-Version", &s.version);
                 }
                 if let Some(key) = &s.session {
                     builder = builder.header("Mcp-Session-Id", key);
@@ -301,11 +304,16 @@ impl Rpc {
             timeout,
         };
         let hello=rpc.request("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"freehand-rust","version":env!("CARGO_PKG_VERSION")}}))?;
+        let version = hello["protocolVersion"]
+            .as_str()
+            .context("missing MCP protocol version")?;
         ensure!(
-            hello["protocolVersion"] == VERSION,
-            "server requested unsupported MCP protocol {}",
-            hello["protocolVersion"]
+            matches!(version, "2025-06-18" | "2025-03-26" | "2024-11-05"),
+            "unsupported MCP protocol {version}"
         );
+        if let Transport::Http(http) = &mut rpc.io {
+            http.version = version.into();
+        }
         rpc.io.send(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             timeout,
@@ -338,6 +346,20 @@ impl Rpc {
         Ok(all)
     }
 }
+fn describe(spec: &Value) -> String {
+    spec["url"].as_str().map(str::to_owned).unwrap_or_else(|| {
+        std::iter::once(spec["command"].as_str().unwrap_or(""))
+            .chain(
+                spec["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
 pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
     let path = home.join("config.json");
     let writing = matches!(
@@ -355,12 +377,26 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             persistent::serve(home, name, fingerprint)?
         }
         None | Some(McpCommand::List) => {
-            for n in scoped::names() {
-                println!("{n}")
+            let local = scoped::names();
+            if local.is_empty() && cfg["mcp_servers"].as_object().is_none_or(|m| m.is_empty()) {
+                println!(
+                    "No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or `freehand mcp add NAME --url URL`."
+                );
+            }
+            for name in local {
+                println!("{name}  ACP session server")
             }
             if let Some(m) = cfg["mcp_servers"].as_object() {
-                for name in m.keys() {
-                    println!("{name}")
+                for (name, spec) in m {
+                    println!(
+                        "{name}  {}{}",
+                        describe(spec),
+                        if spec["persistent"] == true {
+                            " (persistent)"
+                        } else {
+                            ""
+                        }
+                    );
                 }
             }
         }
@@ -393,15 +429,28 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             if *persistent {
                 spec["persistent"] = true.into()
             }
+            if let Some(m) = spec.as_object_mut() {
+                m.retain(|_, v| !v.is_object() || v.as_object().is_some_and(|o| !o.is_empty()));
+            }
+            let label = describe(&spec);
             cfg["mcp_servers"][name] = spec;
             settings::save(&path, &cfg)?;
+            println!(
+                "Added {name}: {label}\nNew sessions are told about it; `freehand mcp tools {name}` checks that it answers."
+            );
         }
         Some(McpCommand::Remove { name }) => {
-            let map = cfg["mcp_servers"]
+            if cfg["mcp_servers"]
                 .as_object_mut()
-                .context("no MCP servers configured")?;
-            ensure!(map.remove(name).is_some(), "unknown server");
+                .and_then(|m| m.remove(name))
+                .is_none()
+            {
+                return Err(
+                    crate::CommandExit(1, format!("No MCP server is called '{name}'.")).into(),
+                );
+            }
             settings::save(&path, &cfg)?;
+            println!("Removed {name}.");
         }
         Some(McpCommand::Tools {
             name,
@@ -416,20 +465,44 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
                 json!({"method":"tools/list"}),
                 *timeout,
             )?)?;
-            if let Some(name) = tool {
-                let t = all
-                    .iter()
-                    .find(|t| t["name"] == *name)
-                    .context("unknown tool")?;
-                println!("{}", serde_json::to_string_pretty(t)?);
-            } else if *json {
-                println!("{}", serde_json::to_string_pretty(&all)?);
+            if *json {
+                println!("{}", output::pretty(&all)?);
+            } else if let Some(wanted) = tool {
+                let Some(t) = all.iter().find(|t| t["name"] == *wanted) else {
+                    let available = all
+                        .iter()
+                        .filter_map(|t| t["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(crate::CommandExit(
+                        1,
+                        format!("{name} has no tool '{wanted}'; it has: {available}."),
+                    )
+                    .into());
+                };
+                println!(
+                    "{wanted}\n{}\n\nInput schema:\n{}",
+                    t["description"].as_str().unwrap_or("").trim(),
+                    output::pretty(t.get("inputSchema").unwrap_or(&serde_json::json!({})))?
+                );
             } else {
+                if all.is_empty() {
+                    println!("{name} offers no tools.")
+                }
                 for t in all {
                     println!(
-                        "{}\t{}",
+                        "{}  {}",
                         t["name"].as_str().unwrap_or(""),
-                        t["description"].as_str().unwrap_or("")
+                        t["description"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
                     );
                 }
             }
@@ -440,7 +513,15 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
             arguments,
             timeout,
         }) => {
-            let args: Value = serde_json::from_str(arguments)?;
+            let mut stdin = String::new();
+            let raw = if arguments == "-" {
+                std::io::stdin().read_to_string(&mut stdin)?;
+                stdin.as_str()
+            } else {
+                arguments
+            };
+            let args: Value = serde_json::from_str(if raw.is_empty() { "{}" } else { raw })
+                .context("The arguments are not valid JSON")?;
             ensure!(args.is_object(), "expected JSON arguments object");
             let v = invoke(
                 home,
@@ -449,8 +530,10 @@ pub fn run(home: &Path, cmd: Option<&McpCommand>) -> Result<()> {
                 json!({"method":"tools/call","params":{"name":tool,"arguments":args}}),
                 *timeout,
             )?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            ensure!(v["isError"] != true, "server reported a tool error");
+            println!("{}", output::text(&v)?);
+            if v["isError"] == true {
+                return Err(crate::CommandExit(1, String::new()).into());
+            }
         }
     }
     Ok(())
@@ -460,7 +543,24 @@ fn invoke(home: &Path, cfg: &Value, name: &str, q: Value, timeout: u64) -> Resul
     if let Some(v) = scoped::invoke(name, q.clone(), timeout)? {
         return Ok(v);
     }
-    let spec = cfg["mcp_servers"].get(name).context("unknown MCP server")?;
+    let spec = cfg["mcp_servers"].get(name).ok_or_else(|| {
+        let names = cfg["mcp_servers"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys().cloned())
+            .collect::<Vec<_>>();
+        crate::CommandExit(
+            2,
+            format!(
+                "No MCP server is called '{name}'{}",
+                if names.is_empty() {
+                    "; none is set up (`freehand mcp add`).".into()
+                } else {
+                    format!("; there are: {}.", names.join(", "))
+                }
+            ),
+        )
+    })?;
     if spec["persistent"] == true {
         return persistent::invoke(home, name, spec, q, timeout);
     }

@@ -21,6 +21,11 @@ impl EditMode for Keys {
     }
     fn parse_event(&mut self, raw: ReedlineRawEvent) -> ReedlineEvent {
         let event: Event = raw.into();
+        if let Event::Key(k) = &event
+            && k.code == KeyCode::Char('?')
+        {
+            return ReedlineEvent::ExecuteHostCommand("/?key".into());
+        }
         if let Event::Key(k) = &event {
             if k.code == KeyCode::Esc {
                 let now = std::time::Instant::now();
