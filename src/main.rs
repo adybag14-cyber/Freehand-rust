@@ -1217,8 +1217,13 @@ fn run(args: &Args) -> Result<u8> {
         match result {
             Ok(answer) => {
                 if interactive {
-                    eprintln!("Worked for {:.1}s", began.elapsed().as_secs_f64());
-                    terminal::title::finish(&home, &session, text, &answer, began.elapsed())?;
+                    let elapsed = began.elapsed();
+                    terminal::title::finish(&home, &session, text, &answer, elapsed)?;
+                    // A client may resume the moment it sees the completion message.
+                    if queued.is_empty() {
+                        session.release_for_input()?;
+                    }
+                    eprintln!("Worked for {:.1}s", elapsed.as_secs_f64());
                 }
                 if args.json {
                     runner.event(json!({"type":"result","status":if resumed{"replied"}else{"done"},"summary":answer,"session":session.dir,"model":session.config.model,"usage":session.meter.usage()}));

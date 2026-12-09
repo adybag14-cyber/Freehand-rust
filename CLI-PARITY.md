@@ -34,15 +34,15 @@ test_env=$(mktemp -d)
 python3 -m venv "$test_env/venv"
 py="$test_env/venv/bin/python"
 "$py" -m pip install ./.reference-freehand pytest
-cargo build --locked --features copilot-sdk
+cargo build --release --locked --features copilot-sdk
 "$py" qa/compare_cli.py --reference-tree .reference-freehand \
-  --reference "$test_env/venv/bin/freehand" --candidate target/debug/freehand \
+  --reference "$test_env/venv/bin/freehand" --candidate target/release/freehand \
   --candidate-revision "$(git rev-parse HEAD)" --report "$test_env/comparison.json"
 "$py" qa/upstream_stdio.py --reference-tree .reference-freehand --junit "$test_env/microsoft.xml"
-"$py" qa/upstream_stdio.py --reference-tree .reference-freehand --candidate target/debug/freehand --junit "$test_env/rust.xml"
+"$py" qa/upstream_stdio.py --reference-tree .reference-freehand --candidate target/release/freehand --junit "$test_env/rust.xml"
 ```
 
-[GitHub Actions](https://github.com/adybag14-cyber/Freehand-rust/actions/workflows/ci.yml) runs the executable comparison on Linux and uploads the JSON and both JUnit files as `cli-parity`. Windows, Linux and macOS also build the release executable and run the native Rust suite with the Copilot SDK feature.
+[GitHub Actions](https://github.com/adybag14-cyber/Freehand-rust/actions/workflows/ci.yml) tests the same Ubuntu 22.04 release executable that it distributes, and uploads the JSON and both JUnit files as `cli-parity`. Windows, Linux and macOS also build the release executable and run the native Rust suite with the Copilot SDK feature.
 
 ## Verification limits
 

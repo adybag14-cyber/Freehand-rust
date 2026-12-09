@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-26-intel]
+        os: [windows-latest, ubuntu-22.04, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -16,6 +16,12 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --features copilot-sdk --all-targets -- -D warnings
       - run: cargo +stable test --locked --features copilot-sdk
+      - run: cargo +stable build --release --locked --features copilot-sdk
+      - name: Select Python for the Microsoft reference
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
       - name: Check out the pinned Microsoft reference
         if: runner.os == 'Linux'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,9 +38,9 @@ jobs:
           py="$RUNNER_TEMP/freehand-oracle/bin/python"
           "$py" -m pip install -q ./.reference-freehand pytest
           mkdir -p "$RUNNER_TEMP/parity"
-          "$py" qa/compare_cli.py --reference-tree .reference-freehand --reference "$RUNNER_TEMP/freehand-oracle/bin/freehand" --candidate target/debug/freehand --candidate-revision "$GITHUB_SHA" --report "$RUNNER_TEMP/parity/comparison.json"
+          "$py" qa/compare_cli.py --reference-tree .reference-freehand --reference "$RUNNER_TEMP/freehand-oracle/bin/freehand" --candidate target/release/freehand --candidate-revision "$GITHUB_SHA" --report "$RUNNER_TEMP/parity/comparison.json"
           "$py" qa/upstream_stdio.py --reference-tree .reference-freehand --junit "$RUNNER_TEMP/parity/microsoft.xml"
-          "$py" qa/upstream_stdio.py --reference-tree .reference-freehand --candidate target/debug/freehand --junit "$RUNNER_TEMP/parity/rust.xml"
+          "$py" qa/upstream_stdio.py --reference-tree .reference-freehand --candidate target/release/freehand --junit "$RUNNER_TEMP/parity/rust.xml"
       - name: Upload executable comparison and test results
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -42,7 +48,6 @@ jobs:
           name: cli-parity
           path: ${{ runner.temp }}/parity/
           if-no-files-found: warn
-      - run: cargo +stable build --release --locked --features copilot-sdk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: freehand-${{ runner.os }}-${{ runner.arch }}
