@@ -1,5 +1,10 @@
 name: Rust CLI
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -8,22 +13,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04, macos-26-intel]
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) && '["windows-latest","windows-11-arm","ubuntu-22.04","ubuntu-22.04-arm","macos-26-intel","macos-15"]' || '["windows-latest","ubuntu-22.04","macos-26-intel"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select native ARM64 toolchain
+        if: runner.arch == 'ARM64'
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) rustup set default-host aarch64-pc-windows-msvc ;;
+            Linux)   rustup set default-host aarch64-unknown-linux-gnu ;;
+            macOS)   rustup set default-host aarch64-apple-darwin ;;
+          esac
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --features copilot-sdk --all-targets -- -D warnings
       - run: cargo +stable test --locked --features copilot-sdk
       - run: cargo +stable build --release --locked --features copilot-sdk
       - name: Select Python for the Microsoft reference
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-22.04'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Check out the pinned Microsoft reference
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-22.04'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/FreeHand
@@ -31,7 +45,7 @@ jobs:
           path: .reference-freehand
           persist-credentials: false
       - name: Compare both executables and run Microsoft terminal tests
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-22.04'
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/freehand-oracle"
@@ -42,7 +56,7 @@ jobs:
           "$py" qa/upstream_stdio.py --reference-tree .reference-freehand --junit "$RUNNER_TEMP/parity/microsoft.xml"
           "$py" qa/upstream_stdio.py --reference-tree .reference-freehand --candidate target/release/freehand --junit "$RUNNER_TEMP/parity/rust.xml"
       - name: Upload executable comparison and test results
-        if: always() && runner.os == 'Linux'
+        if: always() && matrix.os == 'ubuntu-22.04'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cli-parity
@@ -57,3 +71,49 @@ jobs:
             LICENSE
             THIRD_PARTY_NOTICES.md
           if-no-files-found: error
+
+      - name: Package and smoke-test the archive
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          python=python3
+          binary=target/release/freehand
+          if [[ $RUNNER_OS == Windows ]]; then
+            python=python
+            binary=target/release/freehand.exe
+          fi
+          os=$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          arch=$(printf '%s' "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
+          "$python" .github/scripts/package.py "$os" "$arch" --binary "$binary" --output dist
+      - name: Upload release package
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-${{ runner.os }}-${{ runner.arch }}
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-freehand-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Verify packages and publish the Cargo version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-release.sh

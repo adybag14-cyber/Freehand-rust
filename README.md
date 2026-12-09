@@ -4,14 +4,24 @@ A native Rust port of the terminal CLI from Microsoft's [Freehand](https://githu
 
 ## Install
 
-Install a stable Rust toolchain and Bash. On Windows, install [Git for Windows](https://gitforwindows.org/) for Bash. Run the following in PowerShell, Linux or macOS.
+Download the archive for your OS and CPU from the [latest GitHub Release](https://github.com/adybag14-cyber/Freehand-rust/releases/latest).
+
+| Operating system | x64 | ARM64 |
+| --- | --- | --- |
+| Windows | `windows-x64.zip` | `windows-arm64.zip` |
+| macOS | `macos-x64.tar.gz` (Intel) | `macos-arm64.tar.gz` (Apple silicon) |
+| Linux | `linux-x64.tar.gz` | `linux-arm64.tar.gz` |
+
+Asset names start with `freehand-v<VERSION>-`. Extract the archive. In PowerShell run `.\freehand.exe --version`. On Linux or macOS run `./freehand --version`. Each release includes `SHA256SUMS` for checking downloads. Bash is required to run shell commands. On Windows, install [Git for Windows](https://gitforwindows.org/). Set `FREEHAND_BASH` if Bash is in a custom location.
+
+To build from source with a stable Rust toolchain:
 
 ```sh
 cargo install --locked --git https://github.com/adybag14-cyber/Freehand-rust
 freehand doctor
 ```
 
-The installed command is `freehand` (`freehand.exe` on Windows). Set `FREEHAND_BASH` to the path to a Bash executable if it is installed in a custom location. Builds from [GitHub Actions](https://github.com/adybag14-cyber/Freehand-rust/actions/workflows/ci.yml) also include the executable and license as run artifacts.
+The [Rust CLI workflow](https://github.com/adybag14-cyber/Freehand-rust/actions/workflows/ci.yml) publishes a version when a maintainer pushes a `v<VERSION>` tag matching `Cargo.toml`, or selects **Run workflow** on the default branch. It tests the six native builds, runs the extracted executable on each platform and verifies the uploaded checksums before publishing.
 
 ## First session
 
@@ -73,7 +83,7 @@ Example config for a local server:
 }
 ```
 
-Set `max_turns` or `stream` in a session’s own `config.json` to override the runtime limit or transport for that session. `freehand status` and `freehand doctor` return a nonzero exit status when the selected credentials are missing.
+Set `max_turns` or `stream` in a sessionÃ¢â‚¬â„¢s own `config.json` to override the runtime limit or transport for that session. `freehand status` and `freehand doctor` return a nonzero exit status when the selected credentials are missing.
 
 The usage meter tracks provider-reported token counts. Cost estimates use upstream's prices at the reference revision or a custom `pricing_per_token` object in the config. Unknown prices are reported as unknown. The full output of each shell command stays in the session's log directory when the transcript excerpt is truncated.
 
