@@ -216,7 +216,6 @@ pub fn input(editor: &mut Reedline, s: &Session, home: &Path) -> Result<Option<S
                     if screen::shortcuts()? {
                         return Ok(None);
                     }
-                    screen::replay(s)?;
                 } else {
                     editor.run_edit_commands(&[EditCommand::InsertChar('?')]);
                 }

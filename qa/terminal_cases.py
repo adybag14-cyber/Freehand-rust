@@ -12,7 +12,7 @@ import time
 
 
 @contextlib.contextmanager
-def terminal(argv, cwd, env):
+def terminal(argv, cwd, env, *, resizable=False):
     pid, fd = os.forkpty()
     if pid == 0:
         try:
@@ -52,7 +52,11 @@ def terminal(argv, cwd, env):
             os.write(fd, data)
             return position
 
-        yield wait, send
+        def resize(rows, cols):
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.kill(pid, signal.SIGWINCH)
+
+        yield (wait, send, resize) if resizable else (wait, send)
     finally:
         try:
             os.write(fd, b"/quit\r")

@@ -17,6 +17,25 @@ use std::{
     time::Duration,
 };
 
+pub const APPROVAL_OPTIONS: &str = "[y] allow once / [a] allow all for this session / [N] deny";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Approval {
+    Deny,
+    Once,
+    Session,
+}
+
+impl Approval {
+    pub fn parse(answer: &str) -> Self {
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => Self::Once,
+            "a" | "all" => Self::Session,
+            _ => Self::Deny,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Input {
     pub streamed: AtomicBool,
@@ -25,7 +44,7 @@ pub struct Input {
     pub partial: Mutex<String>,
     queue: Mutex<VecDeque<(u64, String)>>,
     next: std::sync::atomic::AtomicU64,
-    confirm: Mutex<Option<mpsc::Sender<bool>>>,
+    confirm: Mutex<Option<mpsc::Sender<Approval>>>,
     done: AtomicBool,
 }
 impl Input {
@@ -43,11 +62,11 @@ impl Input {
             .map(|(_, s)| s)
             .collect()
     }
-    pub fn approve(&self, cwd: &Path, cmd: &str) -> Result<bool> {
+    pub fn approve(&self, cwd: &Path, cmd: &str) -> Result<Approval> {
         let (tx, rx) = mpsc::channel();
         *self.confirm.lock().unwrap() = Some(tx);
         eprint!(
-            "\r\nRun this command in {}?\r\n  {}\r\n[y/N] ",
+            "\r\nRun this command in {}?\r\n  {}\r\n{APPROVAL_OPTIONS} ",
             cwd.display(),
             cmd.escape_debug()
         );
@@ -57,13 +76,13 @@ impl Input {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(v) => return Ok(v),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(Approval::Deny),
             }
         }
     }
     pub(crate) fn submit(&self, text: String) {
         if let Some(tx) = self.confirm.lock().unwrap().take() {
-            let _ = tx.send(matches!(text.trim(), "y" | "Y" | "yes"));
+            let _ = tx.send(Approval::parse(&text));
             return;
         }
         if !text.trim().is_empty() {

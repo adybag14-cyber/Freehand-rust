@@ -34,7 +34,9 @@ freehand
 
 `freehand login` opens the ChatGPT browser sign-in flow. Use `freehand login openai` or `freehand login anthropic` to enter an API key at a hidden prompt. The CLI also reads `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. To use Anthropic, select it with `--provider anthropic`. To check your credentials against a live provider, run `freehand check` with your provider options.
 
-The terminal displays each proposed shell command and its working directory for review. Commands you accept run with your OS account's permissions. In headless mode, supply each permitted command literally with a separate `--allow-command`. Matching includes the arguments, whitespace and shell operators.
+The terminal shows each proposed Bash command and its working directory. Press `y` to allow it once, `a` to allow all Bash commands for the current session, or Enter to deny it. The session choice resets when you open a different conversation or restart Freehand. To start a terminal, headless run, or ACP server with commands already approved, pass `--allow-all-commands`. Commands run with your OS account's permissions and still go through any configured `pre_bash` hook. For a narrower grant, repeat `--allow-command` with an exact command string.
+
+Chat and displayed command output stay in your terminal's normal scrollback when you resize the window or dismiss a menu. Use `freehand -c` to resume a saved conversation, including its recorded tool results.
 
 ```sh
 freehand -p "Explain the current Git status" --allow-command "git status --short"

@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Clone, Copy)]
@@ -19,6 +19,7 @@ pub struct Run<'a> {
     pub live: Option<&'a crate::live::Input>,
     pub home: &'a Path,
     pub allowed: &'a [String],
+    pub allow_all: &'a AtomicBool,
     pub interactive: bool,
     pub json: bool,
 }
@@ -114,27 +115,36 @@ impl Run<'_> {
                 }
             },
         };
-        if !self.allowed.iter().any(|allowed| allowed == cmd) {
+        if !self.allow_all.load(Ordering::Relaxed)
+            && !self.allowed.iter().any(|allowed| allowed == cmd)
+        {
             if !self.interactive {
                 return Ok(
                     "Command was not approved for this headless run; no process was started."
                         .into(),
                 );
             }
-            if let Some(live) = self.live {
-                if !live.approve(&s.cwd, cmd)? {
-                    return Ok("User declined the command; nothing was run.".into());
-                }
+            let approval = if let Some(live) = self.live {
+                live.approve(&s.cwd, cmd)?
             } else {
                 eprint!(
-                    "Run this command in {}?\n  {}\n[y/N] ",
+                    "Run this command in {}?\n  {}\n{} ",
                     s.cwd.display(),
-                    cmd.escape_debug()
+                    cmd.escape_debug(),
+                    crate::live::APPROVAL_OPTIONS
                 );
                 io::stderr().flush()?;
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
-                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                crate::live::Approval::parse(&answer)
+            };
+            match approval {
+                crate::live::Approval::Once => {}
+                crate::live::Approval::Session => {
+                    self.allow_all.store(true, Ordering::Relaxed);
+                    eprintln!("All Bash commands approved for this session.");
+                }
+                crate::live::Approval::Deny => {
                     return Ok("User declined the command; nothing was run.".into());
                 }
             }

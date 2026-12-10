@@ -298,6 +298,31 @@ fn unapproved_commands_cannot_execute_in_headless_mode() {
             .contains("not approved")
     );
 }
+
+#[test]
+fn allow_all_runs_commands_but_still_applies_pre_bash_hooks() {
+    let s = Sandbox::new();
+    let mock = Mock::new(vec![
+        ok(tool_call("printf permitted > first", 5)),
+        ok(tool_call("printf refused > blocked", 5)),
+        ok(response_answer("done")),
+    ]);
+    s.config("openai-responses", &mock.base);
+    let path = s.home.join("config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["hooks"] =
+        json!({"pre_bash": "if grep -q 'refused' ; then echo 'fixture refused' >&2; exit 1; fi"});
+    fs::write(path, cfg.to_string()).unwrap();
+    success(s.run(&["--allow-all-commands", "-p", "test"]));
+    let wire = mock.finish();
+    assert_eq!(fs::read(s.cwd.join("first")).unwrap(), b"permitted");
+    assert!(!s.cwd.join("blocked").exists());
+    assert!(
+        wire.last().unwrap().1["input"]
+            .to_string()
+            .contains("Command blocked by pre_bash hook")
+    );
+}
 #[test]
 fn timeout_stops_descendants() {
     let s = Sandbox::new();

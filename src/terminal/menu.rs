@@ -1,10 +1,10 @@
 use anyhow::Result;
 use crossterm::{
-    cursor::{Hide, MoveTo, Show},
+    cursor::{Hide, MoveTo},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute, queue,
     style::{Attribute, Print, SetAttribute},
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, Clear, ClearType},
 };
 use std::io::{self, Write};
 pub enum Select {
@@ -14,27 +14,12 @@ pub enum Select {
     Delete(usize),
     Cancel,
 }
-struct Screen(bool);
-impl Drop for Screen {
-    fn drop(&mut self) {
-        if self.0 {
-            let _ = execute!(io::stderr(), Show, LeaveAlternateScreen);
-        } else {
-            let _ = execute!(io::stderr(), Show, MoveTo(0, 0), Clear(ClearType::All));
-        }
-        let _ = terminal::disable_raw_mode();
-    }
-}
 pub fn select(title: &str, rows: &[String], sessions: bool) -> Result<Select> {
     if rows.is_empty() {
         return Ok(Select::Cancel);
     }
-    terminal::enable_raw_mode()?;
-    let _screen = Screen(!super::screen::active());
+    let _screen = super::screen::Screen::enter()?;
     let mut out = io::stderr();
-    if _screen.0 {
-        execute!(out, EnterAlternateScreen)?;
-    }
     execute!(out, Hide)?;
     let mut at = 0usize;
     let mut filter = String::new();

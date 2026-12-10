@@ -37,7 +37,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Parser)]
@@ -79,6 +79,9 @@ struct Args {
     /// Permit this exact Bash command for this invocation (repeatable).
     #[arg(long, value_name = "COMMAND")]
     allow_command: Vec<String>,
+    /// Allow all Bash commands for this invocation. Pre-Bash hooks still run.
+    #[arg(long, global = true)]
+    allow_all_commands: bool,
     #[command(subcommand)]
     action: Option<Action>,
     /// Initial message for the interactive session.
@@ -388,6 +391,7 @@ fn dispatch(action: &Action, home: &Path, cwd: &Path, args: &Args) -> Result<()>
                 live: None,
                 home,
                 allowed: &allow,
+                allow_all: &AtomicBool::new(false),
                 interactive: false,
                 json: false,
             };
@@ -660,9 +664,6 @@ fn run(args: &Args) -> Result<u8> {
         }
         session::Session::create(&home, &cwd, c, context::trusted(&home, &cwd)?, interactive)?
     };
-    let screen = interactive
-        .then(terminal::screen::Screen::enter)
-        .transpose()?;
     if interactive && resumed {
         terminal::screen::replay(&session)?;
     }
@@ -700,11 +701,13 @@ fn run(args: &Args) -> Result<u8> {
             }
         }
     }
+    let allow_all = AtomicBool::new(args.allow_all_commands);
     let runner = agent::Run {
         editor: args.content_blocks,
         live: None,
         home: &home,
         allowed: &args.allow_command,
+        allow_all: &allow_all,
         interactive,
         json: args.json,
     };
@@ -714,7 +717,9 @@ fn run(args: &Args) -> Result<u8> {
         eprintln!("Freehand • {} • /help for commands", session.config.model);
     }
     if interactive && !args.message.is_empty() {
-        task = Some(args.message.join(" "));
+        let initial = args.message.join(" ");
+        terminal::screen::print_message(&initial, true);
+        task = Some(initial);
     }
     let mut queued = std::collections::VecDeque::new();
     let mut editor = interactive
@@ -829,7 +834,9 @@ fn run(args: &Args) -> Result<u8> {
                 };
                 if let Some(e) = selected.filter(|e| e.id != session.id) {
                     session = session::Session::open(e)?;
+                    allow_all.store(args.allow_all_commands, Ordering::Relaxed);
                     editor = Some(terminal::line_editor(&home, &session)?);
+                    terminal::screen::replay(&session)?;
                 }
                 continue;
             }
@@ -846,6 +853,7 @@ fn run(args: &Args) -> Result<u8> {
                 copy.meter = session.meter.clone();
                 copy.persist()?;
                 session = copy;
+                allow_all.store(args.allow_all_commands, Ordering::Relaxed);
                 editor = Some(terminal::line_editor(&home, &session)?);
                 println!("Forked into {}", session.id);
                 continue;
@@ -1154,6 +1162,7 @@ fn run(args: &Args) -> Result<u8> {
                     session.trusted,
                     true,
                 )?;
+                allow_all.store(args.allow_all_commands, Ordering::Relaxed);
                 continue;
             }
             s if s.starts_with('/') => {
@@ -1262,9 +1271,7 @@ fn run(args: &Args) -> Result<u8> {
         }
     }
     drop(editor);
-    drop(screen);
     if interactive {
-        terminal::screen::replay(&session)?;
         println!("Session saved · freehand --resume {}", session.id);
     }
     Ok(0)
@@ -1275,6 +1282,7 @@ fn main() -> ExitCode {
         if shell::IN_COMMAND.load(Ordering::SeqCst) {
             shell::INTERRUPTED.store(true, Ordering::SeqCst)
         } else {
+            terminal::screen::restore();
             std::process::exit(130)
         }
     }) {

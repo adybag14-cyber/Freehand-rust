@@ -1,8 +1,8 @@
-use crate::{history, presentation, session::Session};
+use crate::{presentation, session::Session};
 use anyhow::Result;
 use crossterm::{
     cursor::{MoveTo, Show},
-    event::{self, DisableBracketedPaste, DisableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEventKind},
     execute, queue,
     style::Print,
     terminal::{
@@ -15,20 +15,16 @@ use std::{
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-pub fn active() -> bool {
-    ACTIVE.load(Ordering::Acquire)
-}
+/// Only full-screen overlays use the alternate buffer. The conversation
+/// belongs to the terminal's primary buffer and its native scrollback.
 pub struct Screen;
 impl Screen {
     pub fn enter() -> Result<Self> {
-        execute!(
-            io::stderr(),
-            EnterAlternateScreen,
-            MoveTo(0, 0),
-            Clear(ClearType::All)
-        )?;
+        execute!(io::stderr(), EnterAlternateScreen)?;
         ACTIVE.store(true, Ordering::Release);
-        Ok(Self)
+        let screen = Self;
+        terminal::enable_raw_mode()?;
+        Ok(screen)
     }
 }
 impl Drop for Screen {
@@ -38,37 +34,21 @@ impl Drop for Screen {
 }
 pub fn restore() {
     if ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = execute!(io::stderr(), LeaveAlternateScreen);
+        let _ = execute!(io::stderr(), Show, EnableLineWrap);
         let _ = terminal::disable_raw_mode();
-        let _ = execute!(
-            io::stderr(),
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            EnableLineWrap,
-            Show,
-            LeaveAlternateScreen
-        );
     }
 }
 pub fn replay(s: &Session) -> Result<()> {
-    let mut lines = std::collections::VecDeque::new();
-    for row in history::read(&s.dir)? {
-        let text = history::text(&row);
-        if text.trim().is_empty() || text.starts_with("[harness]") {
-            continue;
-        }
-        let shown = match row["role"].as_str() {
-            Some("user") => format!("› {}", presentation::user_text(&text)),
-            Some("assistant") => text,
-            _ => continue,
-        };
-        for line in shown.lines() {
-            if lines.len() == 5000 {
-                lines.pop_front();
-            }
-            lines.push_back(line.to_owned());
-        }
+    presentation::visit_history(&s.dir, true, |label, text, _| {
+        print_message(text, label.starts_with("You"));
+    })
+}
+pub fn print_message(text: &str, user: bool) {
+    if user && !text.is_empty() {
+        print!("› ");
     }
-    for line in lines {
+    for line in text.lines() {
         println!(
             "{}",
             line.chars()
@@ -76,17 +56,9 @@ pub fn replay(s: &Session) -> Result<()> {
                 .collect::<String>()
         );
     }
-    Ok(())
 }
 pub fn shortcuts() -> Result<bool> {
-    struct Raw;
-    impl Drop for Raw {
-        fn drop(&mut self) {
-            let _ = terminal::disable_raw_mode();
-        }
-    }
-    terminal::enable_raw_mode()?;
-    let _raw = Raw;
+    let _screen = Screen::enter()?;
     let keys: Vec<(String, String)> =
         serde_json::from_str(include_str!("../../assets/shortcuts.json"))?;
     let mut pos: usize = 0;
@@ -137,6 +109,5 @@ pub fn shortcuts() -> Result<bool> {
             }
         }
     }
-    execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
     Ok(false)
 }

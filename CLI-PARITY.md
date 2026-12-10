@@ -21,7 +21,7 @@ The remaining observed difference is shell authorization. When the model request
 
 The 196 observations are individual comparisons. Some compare entire JSON structures or stdout, stderr and exit status together. Others compare selected fields or filesystem effects. Paths, elapsed times and generated identifiers vary between runs. The [comparison code](qa/compare_cli.py) shows the normalization for each case. The JSON artifact records both observed values, the pinned Microsoft revision, the Rust revision and the candidate binary's SHA-256.
 
-The suite also runs 11 of Microsoft's ACP subprocess tests and four of its full-screen terminal tests on each executable. The test adapter selects the executable and preauthorizes the literal fixture commands for Rust. The assertions and peer drivers come from the pinned Microsoft checkout. [Test adapter](qa/upstream_stdio.py)
+The suite runs 11 of Microsoft's ACP subprocess tests on each executable. It runs four upstream full-screen tests on the reference. Rust 0.3.1 runs the three shared overlay and startup cases and a Rust-specific PTY test for keeping chat and logs in native scrollback. That test shrinks and grows the terminal with a draft in progress, opens and closes a menu, and checks session-scoped command approval. [Test adapter](qa/upstream_stdio.py) · [Inline terminal regression](qa/inline_terminal.py)
 
 ## Reproduce on Linux
 

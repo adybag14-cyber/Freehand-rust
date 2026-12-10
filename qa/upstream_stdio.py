@@ -98,14 +98,21 @@ def main():
             str(args.junit.resolve()),
         ]
         cases = [str(tree / "tests/test_acp.py") + "::test_" + t for t in TESTS]
+        screen_cases = [
+            "shortcuts_can_be_paged_in_a_small_terminal",
+            "small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel",
+            "a_task_after_freehand_is_the_first_message",
+        ]
+        if args.candidate:
+            # Upstream expects an alternate-screen chat replay on exit. Rust keeps
+            # the conversation in primary scrollback throughout the session.
+            from inline_terminal import check
+            check(args.candidate.resolve(), tree)
+        else:
+            screen_cases.append("quitting_gives_the_terminal_back_as_it_was")
         cases += [
             str(tree / "tests/test_fullscreen.py") + "::test_" + t
-            for t in (
-                "quitting_gives_the_terminal_back_as_it_was",
-                "shortcuts_can_be_paged_in_a_small_terminal",
-                "small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel",
-                "a_task_after_freehand_is_the_first_message",
-            )
+            for t in screen_cases
         ]
         return pytest.main(args0 + cases, plugins=plugins)
 

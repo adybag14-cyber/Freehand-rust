@@ -193,6 +193,9 @@ fn prompt(
     }
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["--resume", sid, "-p", "-", "--content-blocks", "--json"]);
+    if args.allow_all_commands {
+        cmd.arg("--allow-all-commands");
+    }
     for command in &args.allow_command {
         cmd.arg("--allow-command").arg(command);
     }

@@ -137,53 +137,14 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
-pub fn export(home: &Path, id: &str, html: bool) -> Result<String> {
-    let e = session::find(home, id)?;
-    let meta = settings::optional(&e.dir.join(".state/meta.json"))?;
-    let info = settings::read(&e.dir.join("session.json"))?;
-    let cfg = settings::read(&e.dir.join("config.json"))?;
-    let mut title = title(&e.dir)?;
-    if title.is_empty() {
-        title = e.id.clone()
-    }
-    let sub = format!(
-        "Freehand session \u{60}{}\u{60} · {} · {} {} · started {}",
-        e.id,
-        e.cwd.display(),
-        cfg["provider"].as_str().unwrap_or("openai-responses"),
-        cfg["model"].as_str().unwrap_or(""),
-        info["created"].as_str().unwrap_or("None")
-    );
-    let mut md = format!("# {title}\n\n{sub}\n\n");
-    let mut web = html_header(&title, &e, &info, &cfg, &meta);
+pub(crate) fn visit_history(
+    dir: &Path,
+    include_initial: bool,
+    mut show: impl FnMut(&str, &str, bool),
+) -> Result<()> {
     let mut first = true;
-    let mut show = |label: &str, text: &str, code: bool| {
-        if text.is_empty() {
-            return;
-        }
-        if code {
-            md.push_str(&format!(
-                "\u{60}\u{60}\u{60}\u{60}console\n{text}\n\u{60}\u{60}\u{60}\u{60}\n\n"
-            ));
-        } else {
-            md.push_str(&format!("## {label}\n\n{text}\n\n"));
-        }
-        if label == "Model" {
-            web.push_str(&format!(
-                "<div class=\"entry reply\">{}</div>",
-                markdown_html(text)
-            ));
-        } else if code {
-            let (cmd, output) = text.split_once('\n').unwrap_or((text, ""));
-            let (body, tail) = output.rsplit_once('\n').unwrap_or(("", output));
-            let status = tail.trim_matches(['[', ']']).replace(", ", " · ");
-            web.push_str(&format!("<div class=\"entry\"><details class=\"tool {}\"><summary><span class=\"dot\">●</span><span class=\"name\">Bash</span><span class=\"arg\">{}</span><span class=\"side\">{}</span></summary><div class=\"body\"><pre class=\"out\"><code>{}</code></pre><pre class=\"out\">{}</pre></div></details></div>",if tail.starts_with("[exit 0,"){""}else{"bad"},esc(cmd.trim_start_matches("$ ")),esc(&status),esc(cmd),esc(body)));
-        } else {
-            web.push_str(&format!("<div class=\"entry\"><div class=\"label\">{}</div><div class=\"you\">{}</div></div>",esc(label),esc(text)));
-        }
-    };
     let mut calls = std::collections::HashMap::<String, String>::new();
-    for row in history::read(&e.dir)? {
+    for row in history::read(dir)? {
         let log_call =
             |calls: &mut std::collections::HashMap<String, String>, id: &Value, args: &Value| {
                 let raw = args
@@ -224,7 +185,11 @@ pub fn export(home: &Path, id: &str, html: bool) -> Result<String> {
         if row["role"] == "user" && !text.starts_with("[harness]") {
             // In a fresh -p run Microsoft stores the initial task in task.md and
             // uses it as the title. Later human messages are journal entries.
-            if !(first && e.dir.join("task.md").is_file() && text.starts_with("<context>")) {
+            if !(!include_initial
+                && first
+                && dir.join("task.md").is_file()
+                && text.starts_with("<context>"))
+            {
                 show(
                     if row["queued"] == true {
                         "You (queued while the model worked)"
@@ -256,6 +221,54 @@ pub fn export(home: &Path, id: &str, html: bool) -> Result<String> {
             }
         }
     }
+    Ok(())
+}
+
+pub fn export(home: &Path, id: &str, html: bool) -> Result<String> {
+    let e = session::find(home, id)?;
+    let meta = settings::optional(&e.dir.join(".state/meta.json"))?;
+    let info = settings::read(&e.dir.join("session.json"))?;
+    let cfg = settings::read(&e.dir.join("config.json"))?;
+    let mut title = title(&e.dir)?;
+    if title.is_empty() {
+        title = e.id.clone()
+    }
+    let sub = format!(
+        "Freehand session \u{60}{}\u{60} · {} · {} {} · started {}",
+        e.id,
+        e.cwd.display(),
+        cfg["provider"].as_str().unwrap_or("openai-responses"),
+        cfg["model"].as_str().unwrap_or(""),
+        info["created"].as_str().unwrap_or("None")
+    );
+    let mut md = format!("# {title}\n\n{sub}\n\n");
+    let mut web = html_header(&title, &e, &info, &cfg, &meta);
+    let show = |label: &str, text: &str, code: bool| {
+        if text.is_empty() {
+            return;
+        }
+        if code {
+            md.push_str(&format!(
+                "\u{60}\u{60}\u{60}\u{60}console\n{text}\n\u{60}\u{60}\u{60}\u{60}\n\n"
+            ));
+        } else {
+            md.push_str(&format!("## {label}\n\n{text}\n\n"));
+        }
+        if label == "Model" {
+            web.push_str(&format!(
+                "<div class=\"entry reply\">{}</div>",
+                markdown_html(text)
+            ));
+        } else if code {
+            let (cmd, output) = text.split_once('\n').unwrap_or((text, ""));
+            let (body, tail) = output.rsplit_once('\n').unwrap_or(("", output));
+            let status = tail.trim_matches(['[', ']']).replace(", ", " · ");
+            web.push_str(&format!("<div class=\"entry\"><details class=\"tool {}\"><summary><span class=\"dot\">●</span><span class=\"name\">Bash</span><span class=\"arg\">{}</span><span class=\"side\">{}</span></summary><div class=\"body\"><pre class=\"out\"><code>{}</code></pre><pre class=\"out\">{}</pre></div></details></div>",if tail.starts_with("[exit 0,"){""}else{"bad"},esc(cmd.trim_start_matches("$ ")),esc(&status),esc(cmd),esc(body)));
+        } else {
+            web.push_str(&format!("<div class=\"entry\"><div class=\"label\">{}</div><div class=\"you\">{}</div></div>",esc(label),esc(text)));
+        }
+    };
+    visit_history(&e.dir, false, show)?;
     if meta.as_object().is_some_and(|m| !m.is_empty()) {
         let n = |k: &str| meta[k].as_u64().unwrap_or_default();
         let input = n("input_tokens");

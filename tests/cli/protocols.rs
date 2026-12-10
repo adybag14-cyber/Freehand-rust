@@ -2,6 +2,15 @@ use super::*;
 
 #[test]
 fn approved_editor_command_can_use_its_scoped_mcp_binding() {
+    editor_mcp_command(false);
+}
+
+#[test]
+fn acp_forwards_allow_all_to_its_prompt_process() {
+    editor_mcp_command(true);
+}
+
+fn editor_mcp_command(allow_all: bool) {
     let s = Sandbox::new();
     let endpoint = Mock::new(vec![
         ok(
@@ -22,9 +31,14 @@ fn approved_editor_command_can_use_its_scoped_mcp_binding() {
         ok(response_answer("complete")),
     ]);
     s.config("openai-responses", &model.base);
-    let mut child = s
-        .cmd()
-        .args(["--allow-command", &command, "acp"])
+    let mut launch = s.cmd();
+    if allow_all {
+        launch.arg("--allow-all-commands");
+    } else {
+        launch.args(["--allow-command", &command]);
+    }
+    let mut child = launch
+        .arg("acp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
